@@ -180,6 +180,7 @@ pub async fn speak_text_for_user(
 
     {
         let mut call = call_lock.lock().await;
+        let _ = symphonia::default::get_probe();
         let source = SongbirdFile::new(out_path.clone());
         call.enqueue_input(source.into()).await;
     }
@@ -191,3 +192,4 @@ pub async fn speak_text_for_user(
 
     Ok((guild_id, channel_id))
 }
+
