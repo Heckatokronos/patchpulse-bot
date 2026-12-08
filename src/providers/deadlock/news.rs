@@ -1,6 +1,6 @@
 use super::DeadlockClient;
 use crate::error::{BotError, Result};
-use crate::models::{Game, NewsArticle};
+use crate::models::{Game, NewsArticle, NewsCategory};
 use serde::Deserialize;
 
 const DEADLOCK_APP_ID: u32 = 1422450;
@@ -45,7 +45,7 @@ impl DeadlockClient {
     }
 
     async fn fetch_forum_rss(&self, limit: usize) -> Result<Vec<NewsArticle>> {
-        let xml = self.http.get(FORUM_CHANGELOG_RSS).send().await?.text().await?;
+        let xml = self.get_text_with_retry(FORUM_CHANGELOG_RSS).await?;
         let doc = roxmltree::Document::parse(&xml)
             .map_err(|e| BotError::Parse(format!("Ошибка парсинга RSS Deadlock: {e}")))?;
 
@@ -61,6 +61,7 @@ impl DeadlockClient {
 
             out.push(NewsArticle {
                 game: Game::Deadlock,
+                category: NewsCategory::PatchNotes,
                 url,
                 title,
                 description: clean_snippet(&raw_desc, 1400),
@@ -75,7 +76,8 @@ impl DeadlockClient {
         let url = format!(
             "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={DEADLOCK_APP_ID}&count={limit}&maxlength=0"
         );
-        let resp: SteamNewsResponse = self.http.get(&url).send().await?.json().await?;
+        let raw = self.get_text_with_retry(&url).await?;
+        let resp: SteamNewsResponse = serde_json::from_str(&raw)?;
 
         let out = resp
             .appnews
@@ -84,6 +86,7 @@ impl DeadlockClient {
             .filter(|i| i.feedname == "steam_community_announcements")
             .map(|i| NewsArticle {
                 game: Game::Deadlock,
+                category: NewsCategory::from_title_and_url(&i.title, &i.url),
                 url: i.url,
                 title: i.title,
                 description: clean_snippet(&i.contents, 1400),
@@ -102,7 +105,7 @@ fn child_text(node: roxmltree::Node, tag: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-fn clean_snippet(raw: &str, max_chars: usize) -> String {
+pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
     let pre = raw
         .replace("<br>", "\n")
         .replace("<br/>", "\n")

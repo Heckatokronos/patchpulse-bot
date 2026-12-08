@@ -1,7 +1,8 @@
 use super::publisher::DiscordPublisher;
 use super::Context;
 use crate::error::BotError;
-use serenity::all::{Channel, ChannelId};
+use crate::storage::LolNewsFilter;
+use serenity::all::{Channel, ChannelId, Role, RoleId};
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum NewsTarget {
@@ -13,7 +14,15 @@ pub enum NewsTarget {
     Deadlock,
 }
 
-/// Настроить каналы для уведомлений LoL, Clash и Deadlock
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum LolFilterChoice {
+    #[name = "Все новости LoL"]
+    All,
+    #[name = "Только патчноуты и разработка"]
+    PatchAndDevOnly,
+}
+
+/// Настроить каналы, роли для пинга и фильтры новостей
 #[poise::command(
     slash_command,
     guild_only,
@@ -32,21 +41,52 @@ pub async fn setup(
     #[description = "Текстовый канал для патчноутов Deadlock"]
     #[channel_types("Text")]
     deadlock_channel: Option<Channel>,
+
+    #[description = "Роль для пинга при выходе патчноутов"] patch_role: Option<Role>,
+
+    #[description = "Роль для пинга на анонсы и напоминания Clash"] clash_role: Option<Role>,
+
+    #[description = "Какие новости LoL публиковать"] lol_filter: Option<LolFilterChoice>,
+
+    #[description = "Сбросить невыбранные каналы и роли (по умолчанию: нет)"]
+    clear_unset: Option<bool>,
 ) -> Result<(), BotError> {
     let guild_id = ctx.guild_id().expect("Команда только для сервера");
+    let reset_missing = clear_unset.unwrap_or(false);
 
     let settings = ctx
         .data()
         .store
         .update_guild_settings(guild_id, |s| {
-            if let Some(ch) = &lol_channel {
-                s.lol_channel = Some(ch.id());
+            if reset_missing {
+                s.lol_channel = lol_channel.as_ref().map(|c| c.id());
+                s.clash_voice_channel = clash_voice.as_ref().map(|c| c.id());
+                s.deadlock_channel = deadlock_channel.as_ref().map(|c| c.id());
+                s.patch_role = patch_role.as_ref().map(|r| r.id);
+                s.clash_role = clash_role.as_ref().map(|r| r.id);
+            } else {
+                if let Some(ch) = &lol_channel {
+                    s.lol_channel = Some(ch.id());
+                }
+                if let Some(ch) = &clash_voice {
+                    s.clash_voice_channel = Some(ch.id());
+                }
+                if let Some(ch) = &deadlock_channel {
+                    s.deadlock_channel = Some(ch.id());
+                }
+                if let Some(role) = &patch_role {
+                    s.patch_role = Some(role.id);
+                }
+                if let Some(role) = &clash_role {
+                    s.clash_role = Some(role.id);
+                }
             }
-            if let Some(ch) = &clash_voice {
-                s.clash_voice_channel = Some(ch.id());
-            }
-            if let Some(ch) = &deadlock_channel {
-                s.deadlock_channel = Some(ch.id());
+
+            if let Some(filter) = lol_filter {
+                s.lol_news_filter = match filter {
+                    LolFilterChoice::All => LolNewsFilter::All,
+                    LolFilterChoice::PatchAndDevOnly => LolNewsFilter::PatchAndDevOnly,
+                };
             }
         })
         .await?;
@@ -55,15 +95,29 @@ pub async fn setup(
         id.map(|c| format!("<#{c}>"))
             .unwrap_or_else(|| "*не задан*".into())
     };
+    let fmt_role = |id: Option<RoleId>| {
+        id.map(|r| format!("<@&{r}>"))
+            .unwrap_or_else(|| "*без пинга*".into())
+    };
+    let filter_label = match settings.lol_news_filter {
+        LolNewsFilter::All => "Все новости LoL",
+        LolNewsFilter::PatchAndDevOnly => "Только патчноуты и разработка",
+    };
 
     ctx.say(format!(
-        "**Текущие настройки каналов PatchPulse:**\n\
+        "**Текущие настройки PatchPulse для этого сервера:**\n\
          • Новости, Clash и статус LoL: {}\n\
          • Голосовой канал Clash: {}\n\
-         • Новости Deadlock: {}",
+         • Новости Deadlock: {}\n\
+         • Пинг на патчноуты: {}\n\
+         • Пинг на Clash: {}\n\
+         • Фильтр новостей LoL: **{}**",
         fmt_ch(settings.lol_channel),
         fmt_ch(settings.clash_voice_channel),
         fmt_ch(settings.deadlock_channel),
+        fmt_role(settings.patch_role),
+        fmt_role(settings.clash_role),
+        filter_label,
     ))
     .await?;
 
@@ -103,6 +157,11 @@ pub async fn news(
     if matches!(target, NewsTarget::All | NewsTarget::Lol) && settings.lol_channel.is_some() {
         let articles = ctx.data().riot.fetch_latest_news(5).await?;
         for article in articles.into_iter().rev() {
+            if settings.lol_news_filter == LolNewsFilter::PatchAndDevOnly
+                && !article.category.is_patch_or_dev()
+            {
+                continue;
+            }
             if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
                 continue;
             }

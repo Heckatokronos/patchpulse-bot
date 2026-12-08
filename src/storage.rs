@@ -1,10 +1,52 @@
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
-use serenity::all::{ChannelId, GuildId};
-use std::collections::{HashMap, HashSet};
+use serenity::all::{ChannelId, GuildId, RoleId};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::sync::Mutex;
+
+const MAX_HISTORY_ITEMS: usize = 150;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BoundedHistory<T: Eq + Hash + Clone> {
+    items: VecDeque<T>,
+}
+
+impl<T: Eq + Hash + Clone> BoundedHistory<T> {
+    pub fn contains(&self, item: &T) -> bool {
+        self.items.contains(item)
+    }
+
+    pub fn insert(&mut self, item: T) {
+        if self.items.contains(&item) {
+            return;
+        }
+        if self.items.len() >= MAX_HISTORY_ITEMS {
+            self.items.pop_front();
+        }
+        self.items.push_back(item);
+    }
+
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for item in iter {
+            self.insert(item);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LolNewsFilter {
+    #[default]
+    All,
+    PatchAndDevOnly,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuildSettings {
@@ -12,12 +54,26 @@ pub struct GuildSettings {
     pub clash_voice_channel: Option<ChannelId>,
     pub deadlock_channel: Option<ChannelId>,
     #[serde(default)]
-    pub seen_news: HashSet<String>,
+    pub patch_role: Option<RoleId>,
+    #[serde(default)]
+    pub clash_role: Option<RoleId>,
+    #[serde(default)]
+    pub lol_news_filter: LolNewsFilter,
+    #[serde(default)]
+    pub seen_news: BoundedHistory<String>,
+    #[serde(default)]
+    pub seen_incidents: BoundedHistory<String>,
+    #[serde(default)]
+    pub seen_clash_phases: BoundedHistory<i64>,
+    #[serde(default)]
+    pub reminded_clash_phases: BoundedHistory<i64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct StateData {
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     seen_incidents: HashSet<String>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     seen_clash_phases: HashSet<i64>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     seen_news: HashSet<String>,
@@ -38,11 +94,19 @@ impl StateStore {
             Err(_) => StateData::default(),
         };
 
-        // Миграция старого глобального seen_news в настройки каждого сервера без дублей
-        if !data.seen_news.is_empty() {
-            let legacy = std::mem::take(&mut data.seen_news);
+        let legacy_news = std::mem::take(&mut data.seen_news);
+        let legacy_incidents = std::mem::take(&mut data.seen_incidents);
+        let legacy_clash = std::mem::take(&mut data.seen_clash_phases);
+
+        if !legacy_news.is_empty() || !legacy_incidents.is_empty() || !legacy_clash.is_empty() {
             for settings in data.guilds.values_mut() {
-                settings.seen_news.extend(legacy.iter().cloned());
+                settings.seen_news.extend(legacy_news.iter().cloned());
+                settings
+                    .seen_incidents
+                    .extend(legacy_incidents.iter().cloned());
+                settings
+                    .seen_clash_phases
+                    .extend(legacy_clash.iter().copied());
             }
         }
 
@@ -72,23 +136,66 @@ impl StateStore {
         self.inner.lock().await.guilds.clone()
     }
 
-    pub async fn is_incident_seen(&self, key: &str) -> bool {
-        self.inner.lock().await.seen_incidents.contains(key)
+    pub async fn is_incident_seen(&self, guild_id: GuildId, key: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .guilds
+            .get(&guild_id)
+            .map(|g| g.seen_incidents.contains(&key.to_string()))
+            .unwrap_or(false)
     }
 
-    pub async fn mark_incident_seen(&self, key: String) -> Result<()> {
+    pub async fn mark_incident_seen(&self, guild_id: GuildId, key: String) -> Result<()> {
         let mut guard = self.inner.lock().await;
-        guard.seen_incidents.insert(key);
+        guard
+            .guilds
+            .entry(guild_id)
+            .or_default()
+            .seen_incidents
+            .insert(key);
         self.persist(&guard).await
     }
 
-    pub async fn is_clash_seen(&self, phase_id: i64) -> bool {
-        self.inner.lock().await.seen_clash_phases.contains(&phase_id)
+    pub async fn is_clash_seen(&self, guild_id: GuildId, phase_id: i64) -> bool {
+        self.inner
+            .lock()
+            .await
+            .guilds
+            .get(&guild_id)
+            .map(|g| g.seen_clash_phases.contains(&phase_id))
+            .unwrap_or(false)
     }
 
-    pub async fn mark_clash_seen(&self, phase_id: i64) -> Result<()> {
+    pub async fn mark_clash_seen(&self, guild_id: GuildId, phase_id: i64) -> Result<()> {
         let mut guard = self.inner.lock().await;
-        guard.seen_clash_phases.insert(phase_id);
+        guard
+            .guilds
+            .entry(guild_id)
+            .or_default()
+            .seen_clash_phases
+            .insert(phase_id);
+        self.persist(&guard).await
+    }
+
+    pub async fn is_clash_reminded(&self, guild_id: GuildId, phase_id: i64) -> bool {
+        self.inner
+            .lock()
+            .await
+            .guilds
+            .get(&guild_id)
+            .map(|g| g.reminded_clash_phases.contains(&phase_id))
+            .unwrap_or(false)
+    }
+
+    pub async fn mark_clash_reminded(&self, guild_id: GuildId, phase_id: i64) -> Result<()> {
+        let mut guard = self.inner.lock().await;
+        guard
+            .guilds
+            .entry(guild_id)
+            .or_default()
+            .reminded_clash_phases
+            .insert(phase_id);
         self.persist(&guard).await
     }
 
@@ -98,14 +205,18 @@ impl StateStore {
             .await
             .guilds
             .get(&guild_id)
-            .map(|g| g.seen_news.contains(url))
+            .map(|g| g.seen_news.contains(&url.to_string()))
             .unwrap_or(false)
     }
 
     pub async fn mark_news_seen(&self, guild_id: GuildId, url: String) -> Result<()> {
         let mut guard = self.inner.lock().await;
-        let entry = guard.guilds.entry(guild_id).or_default();
-        entry.seen_news.insert(url);
+        guard
+            .guilds
+            .entry(guild_id)
+            .or_default()
+            .seen_news
+            .insert(url);
         self.persist(&guard).await
     }
 

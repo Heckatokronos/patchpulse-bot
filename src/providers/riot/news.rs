@@ -1,12 +1,12 @@
 use super::RiotClient;
 use crate::error::{BotError, Result};
-use crate::models::{Game, NewsArticle};
+use crate::models::{Game, NewsArticle, NewsCategory};
 use serde_json::Value;
 
 impl RiotClient {
     pub async fn fetch_latest_news(&self, limit: usize) -> Result<Vec<NewsArticle>> {
         let url = format!("https://www.leagueoflegends.com/{}/news/", self.news_locale);
-        let html = self.http.get(&url).send().await?.text().await?;
+        let html = self.get_text_with_retry(&url, false).await?;
 
         let next_data = parse_next_data(&html)?;
         let mut articles = Vec::new();
@@ -14,10 +14,22 @@ impl RiotClient {
         articles.truncate(limit);
 
         for article in &mut articles {
+            if let Some(cached) = self.article_cache.read().await.get(&article.url).cloned() {
+                if !cached.is_empty() {
+                    article.description = cached;
+                }
+                continue;
+            }
+
             if let Ok(full_desc) = self.fetch_article_summary(&article.url).await {
                 if !full_desc.is_empty() {
-                    article.description = full_desc;
+                    article.description = full_desc.clone();
                 }
+                let mut cache = self.article_cache.write().await;
+                if cache.len() >= 100 {
+                    cache.clear();
+                }
+                cache.insert(article.url.clone(), article.description.clone());
             }
         }
 
@@ -25,7 +37,7 @@ impl RiotClient {
     }
 
     async fn fetch_article_summary(&self, article_url: &str) -> Result<String> {
-        let html = self.http.get(article_url).send().await?.text().await?;
+        let html = self.get_text_with_retry(article_url, false).await?;
         let mut paragraphs = Vec::new();
 
         if let Ok(next_data) = parse_next_data(&html) {
@@ -82,6 +94,7 @@ fn extract_articles(val: &Value, out: &mut Vec<NewsArticle>) {
                     if !out.iter().any(|a| a.url == full_url) {
                         out.push(NewsArticle {
                             game: Game::LeagueOfLegends,
+                            category: NewsCategory::from_title_and_url(title, &full_url),
                             url: full_url,
                             title: title.to_string(),
                             description: clean_html_text(desc, 900),
@@ -155,7 +168,7 @@ fn extract_meta_description(html: &str) -> Option<String> {
     None
 }
 
-fn clean_html_text(raw: &str, max_chars: usize) -> String {
+pub fn clean_html_text(raw: &str, max_chars: usize) -> String {
     let pre = raw
         .replace("<br>", "\n")
         .replace("<br/>", "\n")
@@ -201,7 +214,6 @@ fn clean_html_text(raw: &str, max_chars: usize) -> String {
         return joined;
     }
 
-    // Режем аккуратно по последней целой строке или пробелу, чтобы не обрывать слова
     let mut cut = String::new();
     for line in &lines {
         let next_len = if cut.is_empty() {
