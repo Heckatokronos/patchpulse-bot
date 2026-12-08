@@ -99,32 +99,34 @@ pub async fn run_idle_watcher(
 pub async fn leave_if_channel_empty(ctx: &Context, tracker: &VoiceTracker, guild_id: GuildId) {
     let bot_id = ctx.cache.current_user().id;
 
-    let (bot_channel, has_humans) = match ctx.cache.guild(guild_id) {
-        Some(guild) => {
-            let Some(bot_ch) = guild.voice_states.get(&bot_id).and_then(|vs| vs.channel_id) else {
-                tracker.remove(guild_id).await;
-                return;
-            };
+    let status = ctx.cache.guild(guild_id).map(|guild| {
+        let Some(bot_ch) = guild.voice_states.get(&bot_id).and_then(|vs| vs.channel_id) else {
+            return (false, false);
+        };
 
-            let humans_present = guild.voice_states.iter().any(|(uid, vs)| {
-                *uid != bot_id
-                    && vs.channel_id == Some(bot_ch)
-                    && !guild.members.get(uid).map(|m| m.user.bot).unwrap_or(false)
-            });
+        let humans_present = guild.voice_states.iter().any(|(uid, vs)| {
+            *uid != bot_id
+                && vs.channel_id == Some(bot_ch)
+                && !guild.members.get(uid).map(|m| m.user.bot).unwrap_or(false)
+        });
 
-            (Some(bot_ch), humans_present)
+        (true, humans_present)
+    });
+
+    match status {
+        Some((false, _)) => {
+            tracker.remove(guild_id).await;
         }
-        None => return,
-    };
-
-    if bot_channel.is_some() && !has_humans {
-        if let Some(manager) = songbird::get(ctx).await {
-            if manager.get(guild_id).is_some() {
-                let _ = manager.remove(guild_id).await;
-                info!("Автовыход из голосового канала на сервере {guild_id}: все участники вышли.");
+        Some((true, false)) => {
+            if let Some(manager) = songbird::get(ctx).await {
+                if manager.get(guild_id).is_some() {
+                    let _ = manager.remove(guild_id).await;
+                    info!("Автовыход из голосового канала на сервере {guild_id}: все участники вышли.");
+                }
             }
+            tracker.remove(guild_id).await;
         }
-        tracker.remove(guild_id).await;
+        _ => {}
     }
 }
 
@@ -339,3 +341,4 @@ pub async fn speak_text_for_user(
 
     Ok((guild_id, channel_id))
 }
+
