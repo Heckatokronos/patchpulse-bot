@@ -14,6 +14,7 @@ use providers::cs2::Cs2Client;
 use providers::deadlock::DeadlockClient;
 use providers::riot::RiotClient;
 use serenity::all::{ClientBuilder, GatewayIntents};
+use songbird::SerenityInit;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -48,14 +49,21 @@ async fn main() -> error::Result<()> {
         metrics: Arc::clone(&metrics),
     });
 
-    let mut client = ClientBuilder::new(&cfg.discord_token, GatewayIntents::non_privileged())
+    let intents = GatewayIntents::non_privileged()
+        | GatewayIntents::GUILD_VOICE_STATES
+        | GatewayIntents::DIRECT_MESSAGES
+        | GatewayIntents::MESSAGE_CONTENT;
+
+    let mut client = ClientBuilder::new(&cfg.discord_token, intents)
         .framework(framework)
         .event_handler(ComponentHandler {
+            store: Arc::clone(&store),
             interactions: Arc::clone(&interactions),
             metrics: Arc::clone(&metrics),
             shutdown_rx: shutdown_rx.clone(),
             presence_started: AtomicBool::new(false),
         })
+        .register_songbird()
         .await?;
 
     let http = Arc::clone(&client.http);
@@ -80,7 +88,7 @@ async fn main() -> error::Result<()> {
         shard_manager.shutdown_all().await;
     });
 
-    info!("Запуск PatchPulse v0.4.0...");
+    info!("Запуск PatchPulse v0.5.0...");
     client.start().await?;
     let _ = poller_handle.await;
     info!("PatchPulse корректно остановлен.");

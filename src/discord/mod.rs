@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod interactions;
 pub mod publisher;
+pub mod tts;
 
 use crate::error::BotError;
 use crate::models::BotMetrics;
@@ -9,7 +10,7 @@ use crate::providers::deadlock::DeadlockClient;
 use crate::providers::riot::RiotClient;
 use crate::storage::StateStore;
 use interactions::InteractionStore;
-use serenity::all::{ActivityData, EventHandler, Interaction, OnlineStatus, Ready};
+use serenity::all::{ActivityData, EventHandler, Interaction, Message, OnlineStatus, Ready};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -28,6 +29,7 @@ pub struct AppState {
 pub type Context<'a> = poise::Context<'a, AppState, BotError>;
 
 pub struct ComponentHandler {
+    pub store: Arc<StateStore>,
     pub interactions: Arc<InteractionStore>,
     pub metrics: Arc<BotMetrics>,
     pub shutdown_rx: watch::Receiver<bool>,
@@ -73,6 +75,22 @@ impl EventHandler for ComponentHandler {
         });
     }
 
+    async fn message(&self, ctx: serenity::all::Context, msg: Message) {
+        if msg.author.bot || msg.guild_id.is_some() {
+            return;
+        }
+
+        match tts::speak_text_for_user(&ctx, &self.store, msg.author.id, &msg.content).await {
+            Ok((_, ch_id)) => {
+                let _ = msg.react(&ctx.http, '🔊').await;
+                info!("TTS из ЛС от {} озвучен в канале {ch_id}", msg.author.name);
+            }
+            Err(e) => {
+                let _ = msg.channel_id.say(&ctx.http, format!("❌ {e}")).await;
+            }
+        }
+    }
+
     async fn interaction_create(&self, ctx: serenity::all::Context, interaction: Interaction) {
         if let Interaction::Component(comp) = interaction {
             if let Err(e) =
@@ -95,6 +113,9 @@ pub fn build_framework(state: AppState) -> poise::Framework<AppState, BotError> 
                 commands::rotation(),
                 commands::status(),
                 commands::health(),
+                commands::voice(),
+                commands::say(),
+                commands::leave(),
             ],
             ..Default::default()
         })

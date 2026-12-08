@@ -1,5 +1,6 @@
 use super::interactions::{build_lfg_components, build_lfg_embed};
 use super::publisher::DiscordPublisher;
+use super::tts::{speak_text_for_user, TtsVoice};
 use super::Context;
 use crate::error::BotError;
 use crate::storage::LolNewsFilter;
@@ -27,7 +28,72 @@ pub enum LolFilterChoice {
     PatchAndDevOnly,
 }
 
-/// Настроить каналы, роли для пинга, ветки и фильтры новостей
+/// Выбрать голос для озвучки сообщений (TTS)
+#[poise::command(slash_command)]
+pub async fn voice(
+    ctx: Context<'_>,
+    #[description = "Выберите голос для озвучки"] preset: TtsVoice,
+) -> Result<(), BotError> {
+    ctx.data()
+        .store
+        .set_user_voice(ctx.author().id, preset.edge_id().to_string())
+        .await?;
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!(
+                "🗣️ Выбран голос: **{}** (`{}`)",
+                preset.display_name(),
+                preset.edge_id()
+            ))
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Озвучить текст в вашем текущем голосовом канале
+#[poise::command(slash_command, guild_only)]
+pub async fn say(
+    ctx: Context<'_>,
+    #[description = "Текст, который должен произнести бот"] text: String,
+) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+
+    match speak_text_for_user(
+        ctx.serenity_context(),
+        &ctx.data().store,
+        ctx.author().id,
+        &text,
+    )
+    .await
+    {
+        Ok((_, ch_id)) => {
+            ctx.say(format!("🔊 Озвучено в <#{ch_id}>.")).await?;
+        }
+        Err(e) => {
+            ctx.say(format!("❌ {e}")).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Отключить бота от голосового канала
+#[poise::command(slash_command, guild_only)]
+pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
+    let guild_id = ctx.guild_id().expect("Команда только для сервера");
+    if let Some(manager) = songbird::get(ctx.serenity_context()).await {
+        if manager.get(guild_id).is_some() {
+            let _ = manager.remove(guild_id).await;
+            ctx.say("👋 Вышел из голосового канала.").await?;
+            return Ok(());
+        }
+    }
+    ctx.say("Я сейчас не нахожусь в голосовом канале.").await?;
+    Ok(())
+}
+
+/// Настроить каналы, роли для пинга, TTS-доступ, ветки и фильтры новостей
 #[poise::command(
     slash_command,
     guild_only,
@@ -56,6 +122,8 @@ pub async fn setup(
 
     #[description = "Роль для пинга на анонсы и напоминания Clash"] clash_role: Option<Role>,
 
+    #[description = "Роль, которой разрешено озвучивать текст через TTS"] tts_role: Option<Role>,
+
     #[description = "Какие новости LoL публиковать"] lol_filter: Option<LolFilterChoice>,
 
     #[description = "Создавать ветки обсуждения под патчноутами"] auto_threads: Option<bool>,
@@ -77,6 +145,7 @@ pub async fn setup(
                 s.cs2_channel = cs2_channel.as_ref().map(|c| c.id());
                 s.patch_role = patch_role.as_ref().map(|r| r.id);
                 s.clash_role = clash_role.as_ref().map(|r| r.id);
+                s.tts_role = tts_role.as_ref().map(|r| r.id);
             } else {
                 if let Some(ch) = &lol_channel {
                     s.lol_channel = Some(ch.id());
@@ -95,6 +164,9 @@ pub async fn setup(
                 }
                 if let Some(role) = &clash_role {
                     s.clash_role = Some(role.id);
+                }
+                if let Some(role) = &tts_role {
+                    s.tts_role = Some(role.id);
                 }
             }
 
@@ -115,9 +187,9 @@ pub async fn setup(
         id.map(|c| format!("<#{c}>"))
             .unwrap_or_else(|| "*не задан*".into())
     };
-    let fmt_role = |id: Option<RoleId>| {
+    let fmt_role = |id: Option<RoleId>, empty_label: &str| {
         id.map(|r| format!("<@&{r}>"))
-            .unwrap_or_else(|| "*без пинга*".into())
+            .unwrap_or_else(|| empty_label.into())
     };
     let filter_label = match settings.lol_news_filter {
         LolNewsFilter::All => "Все новости LoL",
@@ -132,14 +204,16 @@ pub async fn setup(
          • Новости CS2: {}\n\
          • Пинг на патчноуты: {}\n\
          • Пинг на Clash: {}\n\
+         • Доступ к TTS: {}\n\
          • Авто-ветки под патчами: **{}**\n\
          • Фильтр новостей LoL: **{}**",
         fmt_ch(settings.lol_channel),
         fmt_ch(settings.clash_voice_channel),
         fmt_ch(settings.deadlock_channel),
         fmt_ch(settings.cs2_channel),
-        fmt_role(settings.patch_role),
-        fmt_role(settings.clash_role),
+        fmt_role(settings.patch_role, "*без пинга*"),
+        fmt_role(settings.clash_role, "*без пинга*"),
+        fmt_role(settings.tts_role, "*отключено*"),
         if settings.auto_threads { "вкл" } else { "выкл" },
         filter_label,
     ))
@@ -378,7 +452,7 @@ pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
     };
 
     let embed = CreateEmbed::new()
-        .title("🩺 Диагностика PatchPulse v0.4.0")
+        .title("🩺 Диагностика PatchPulse v0.5.0")
         .description(format!(
             "• **Аптайм:** {hours}ч {mins}м {secs}с\n\
              • **Последний цикл опроса:** {last_poll}\n\

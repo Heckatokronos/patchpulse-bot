@@ -1,6 +1,6 @@
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
-use serenity::all::{ChannelId, GuildId, RoleId};
+use serenity::all::{ChannelId, GuildId, RoleId, UserId};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -60,6 +60,8 @@ pub struct GuildSettings {
     #[serde(default)]
     pub clash_role: Option<RoleId>,
     #[serde(default)]
+    pub tts_role: Option<RoleId>,
+    #[serde(default)]
     pub lol_news_filter: LolNewsFilter,
     #[serde(default)]
     pub auto_threads: bool,
@@ -83,6 +85,8 @@ struct StateData {
     seen_news: HashSet<String>,
     #[serde(default)]
     guilds: HashMap<GuildId, GuildSettings>,
+    #[serde(default)]
+    user_voices: HashMap<UserId, String>,
 }
 
 pub struct StateStore {
@@ -118,6 +122,22 @@ impl StateStore {
             path,
             inner: Mutex::new(data),
         }
+    }
+
+    pub async fn set_user_voice(&self, user_id: UserId, voice_id: String) -> Result<()> {
+        let mut guard = self.inner.lock().await;
+        guard.user_voices.insert(user_id, voice_id);
+        self.persist(&guard).await
+    }
+
+    pub async fn get_user_voice(&self, user_id: UserId) -> String {
+        self.inner
+            .lock()
+            .await
+            .user_voices
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_else(|| "ru-RU-DmitryNeural".to_string())
     }
 
     pub async fn update_guild_settings<F>(&self, guild_id: GuildId, f: F) -> Result<GuildSettings>

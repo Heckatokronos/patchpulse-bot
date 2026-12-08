@@ -14,6 +14,9 @@ pub enum BotError {
     #[error("Ошибка Discord API: {0}")]
     Discord(#[from] serenity::Error),
 
+    #[error("Ошибка голосового модуля: {0}")]
+    Voice(String),
+
     #[error("Недействительный или истёкший Riot API Key (HTTP {status})")]
     RiotUnauthorized { status: u16 },
 
