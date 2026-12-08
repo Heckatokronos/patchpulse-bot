@@ -105,13 +105,16 @@ fn resolve_effective_voice(configured_voice: &str, text: &str) -> String {
 }
 
 async fn run_edge_tts(voice: &str, text: &str, out_path: &Path) -> std::result::Result<(), String> {
-    let output = Command::new("edge-tts")
-        .arg(format!("--voice={voice}"))
+    let mut cmd = Command::new("edge-tts");
+    cmd.arg(format!("--voice={voice}"))
         .arg(format!("--text={text}"))
         .arg("--write-media")
         .arg(out_path)
-        .output()
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(12), cmd.output())
         .await
+        .map_err(|_| "Таймаут ожидания ответа от edge-tts (12 сек)".to_string())?
         .map_err(|e| format!("Не удалось запустить edge-tts: {e}"))?;
 
     if !output.status.success() {
@@ -161,7 +164,7 @@ pub async fn speak_text_for_user(
     let out_path: PathBuf = std::env::temp_dir().join(format!("patchpulse_tts_{ts}.mp3"));
 
     if let Err(first_err) = run_edge_tts(&voice_id, text, &out_path).await {
-        if first_err.contains("NoAudioReceived") {
+        if first_err.contains("NoAudioReceived") || first_err.contains("Таймаут") {
             tokio::time::sleep(Duration::from_millis(400)).await;
             let retry_text = if text.ends_with(['.', '!', '?']) {
                 text.to_string()
@@ -192,4 +195,5 @@ pub async fn speak_text_for_user(
 
     Ok((guild_id, channel_id))
 }
+
 
