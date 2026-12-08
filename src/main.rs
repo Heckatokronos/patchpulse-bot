@@ -8,6 +8,7 @@ mod worker;
 
 use config::{Config, APP_VERSION};
 use discord::interactions::InteractionStore;
+use discord::tts::VoiceTracker;
 use discord::{build_framework, AppState, ComponentHandler};
 use models::BotMetrics;
 use providers::cs2::Cs2Client;
@@ -40,6 +41,7 @@ async fn main() -> error::Result<()> {
     let cs2 = Arc::new(Cs2Client::new());
     let interactions = Arc::new(InteractionStore::new());
     let metrics = Arc::new(BotMetrics::new());
+    let voice_tracker = Arc::new(VoiceTracker::new());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -51,6 +53,7 @@ async fn main() -> error::Result<()> {
         store: Arc::clone(&store),
         interactions: Arc::clone(&interactions),
         metrics: Arc::clone(&metrics),
+        voice_tracker: Arc::clone(&voice_tracker),
     });
 
     let intents = GatewayIntents::non_privileged()
@@ -65,8 +68,9 @@ async fn main() -> error::Result<()> {
             store: Arc::clone(&store),
             interactions: Arc::clone(&interactions),
             metrics: Arc::clone(&metrics),
+            voice_tracker: Arc::clone(&voice_tracker),
             shutdown_rx: shutdown_rx.clone(),
-            presence_started: AtomicBool::new(false),
+            background_started: AtomicBool::new(false),
         })
         .register_songbird()
         .await?;

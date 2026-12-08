@@ -11,12 +11,15 @@ use crate::providers::deadlock::DeadlockClient;
 use crate::providers::riot::RiotClient;
 use crate::storage::StateStore;
 use interactions::InteractionStore;
-use serenity::all::{ActivityData, EventHandler, Interaction, Message, OnlineStatus, Ready};
+use serenity::all::{
+    ActivityData, EventHandler, Interaction, Message, OnlineStatus, Ready, VoiceState,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::time::{interval, Duration};
 use tracing::{error, info};
+use tts::VoiceTracker;
 
 pub struct AppState {
     pub cfg: Arc<Config>,
@@ -26,6 +29,7 @@ pub struct AppState {
     pub store: Arc<StateStore>,
     pub interactions: Arc<InteractionStore>,
     pub metrics: Arc<BotMetrics>,
+    pub voice_tracker: Arc<VoiceTracker>,
 }
 
 pub type Context<'a> = poise::Context<'a, AppState, BotError>;
@@ -35,8 +39,9 @@ pub struct ComponentHandler {
     pub store: Arc<StateStore>,
     pub interactions: Arc<InteractionStore>,
     pub metrics: Arc<BotMetrics>,
+    pub voice_tracker: Arc<VoiceTracker>,
     pub shutdown_rx: watch::Receiver<bool>,
-    pub presence_started: AtomicBool,
+    pub background_started: AtomicBool,
 }
 
 #[serenity::async_trait]
@@ -44,13 +49,14 @@ impl EventHandler for ComponentHandler {
     async fn ready(&self, ctx: serenity::all::Context, ready: Ready) {
         info!("Discord подключён как {}", ready.user.name);
 
-        if self.presence_started.swap(true, Ordering::SeqCst) {
+        if self.background_started.swap(true, Ordering::SeqCst) {
             return;
         }
 
         let metrics = Arc::clone(&self.metrics);
         let rotate_secs = self.cfg.presence_rotate_secs;
         let mut shutdown_rx = self.shutdown_rx.clone();
+        let presence_ctx = ctx.clone();
 
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(rotate_secs));
@@ -67,7 +73,7 @@ impl EventHandler for ComponentHandler {
                         let pool = metrics.presence_pool();
                         if !pool.is_empty() {
                             let status_text = &pool[idx % pool.len()];
-                            ctx.set_presence(
+                            presence_ctx.set_presence(
                                 Some(ActivityData::custom(status_text)),
                                 OnlineStatus::Online,
                             );
@@ -77,6 +83,24 @@ impl EventHandler for ComponentHandler {
                 }
             }
         });
+
+        tokio::spawn(tts::run_idle_watcher(
+            ctx,
+            Arc::clone(&self.voice_tracker),
+            self.cfg.tts_idle_timeout_secs,
+            self.shutdown_rx.clone(),
+        ));
+    }
+
+    async fn voice_state_update(
+        &self,
+        ctx: serenity::all::Context,
+        _old: Option<VoiceState>,
+        new: VoiceState,
+    ) {
+        if let Some(guild_id) = new.guild_id {
+            tts::leave_if_channel_empty(&ctx, &self.voice_tracker, guild_id).await;
+        }
     }
 
     async fn message(&self, ctx: serenity::all::Context, msg: Message) {
@@ -84,8 +108,15 @@ impl EventHandler for ComponentHandler {
             return;
         }
 
-        match tts::speak_text_for_user(&ctx, &self.cfg, &self.store, msg.author.id, &msg.content)
-            .await
+        match tts::speak_text_for_user(
+            &ctx,
+            &self.cfg,
+            &self.store,
+            &self.voice_tracker,
+            msg.author.id,
+            &msg.content,
+        )
+        .await
         {
             Ok((_, ch_id)) => {
                 let _ = msg.react(&ctx.http, '🔊').await;

@@ -38,6 +38,7 @@ pub async fn say(
         ctx.serenity_context(),
         &ctx.data().cfg,
         &ctx.data().store,
+        &ctx.data().voice_tracker,
         ctx.author().id,
         &text,
     )
@@ -57,6 +58,8 @@ pub async fn say(
 #[poise::command(slash_command, guild_only)]
 pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     let guild_id = ctx.guild_id().expect("Команда только для сервера");
+    ctx.data().voice_tracker.remove(guild_id).await;
+
     if let Some(manager) = songbird::get(ctx.serenity_context()).await {
         if manager.get(guild_id).is_some() {
             let _ = manager.remove(guild_id).await;

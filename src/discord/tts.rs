@@ -3,13 +3,130 @@ use crate::error::{BotError, Result};
 use crate::storage::StateStore;
 use serenity::all::{ChannelId, Context, GuildId, UserId};
 use songbird::input::File as SongbirdFile;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::process::Command;
+use tokio::sync::{watch, Mutex};
+use tokio::time::interval;
+use tracing::info;
 
 const TTS_RETRY_DELAY_MS: u64 = 400;
 const TTS_TEMP_FILE_TTL_SECS: u64 = 45;
+const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
+
+#[derive(Default)]
+pub struct VoiceTracker {
+    last_activity: Mutex<HashMap<GuildId, Instant>>,
+}
+
+impl VoiceTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn touch(&self, guild_id: GuildId) {
+        self.last_activity
+            .lock()
+            .await
+            .insert(guild_id, Instant::now());
+    }
+
+    pub async fn remove(&self, guild_id: GuildId) {
+        self.last_activity.lock().await.remove(&guild_id);
+    }
+
+    pub async fn expired_guilds(&self, timeout: Duration) -> Vec<GuildId> {
+        let now = Instant::now();
+        let guard = self.last_activity.lock().await;
+        guard
+            .iter()
+            .filter_map(|(&guild_id, &last)| {
+                if now.duration_since(last) >= timeout {
+                    Some(guild_id)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+pub async fn run_idle_watcher(
+    ctx: Context,
+    tracker: Arc<VoiceTracker>,
+    idle_timeout_secs: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    if idle_timeout_secs == 0 {
+        return;
+    }
+
+    let timeout = Duration::from_secs(idle_timeout_secs);
+    let mut ticker = interval(Duration::from_secs(IDLE_CHECK_INTERVAL_SECS));
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                let expired = tracker.expired_guilds(timeout).await;
+                if expired.is_empty() {
+                    continue;
+                }
+
+                let Some(manager) = songbird::get(&ctx).await else {
+                    continue;
+                };
+
+                for guild_id in expired {
+                    if manager.get(guild_id).is_some() {
+                        let _ = manager.remove(guild_id).await;
+                        info!("Автовыход из голосового канала на сервере {guild_id}: нет команд более {} сек.", idle_timeout_secs);
+                    }
+                    tracker.remove(guild_id).await;
+                }
+            }
+        }
+    }
+}
+
+pub async fn leave_if_channel_empty(ctx: &Context, tracker: &VoiceTracker, guild_id: GuildId) {
+    let bot_id = ctx.cache.current_user().id;
+
+    let (bot_channel, has_humans) = match ctx.cache.guild(guild_id) {
+        Some(guild) => {
+            let Some(bot_ch) = guild.voice_states.get(&bot_id).and_then(|vs| vs.channel_id) else {
+                tracker.remove(guild_id).await;
+                return;
+            };
+
+            let humans_present = guild.voice_states.iter().any(|(uid, vs)| {
+                *uid != bot_id
+                    && vs.channel_id == Some(bot_ch)
+                    && !guild.members.get(uid).map(|m| m.user.bot).unwrap_or(false)
+            });
+
+            (Some(bot_ch), humans_present)
+        }
+        None => return,
+    };
+
+    if bot_channel.is_some() && !has_humans {
+        if let Some(manager) = songbird::get(ctx).await {
+            if manager.get(guild_id).is_some() {
+                let _ = manager.remove(guild_id).await;
+                info!("Автовыход из голосового канала на сервере {guild_id}: все участники вышли.");
+            }
+        }
+        tracker.remove(guild_id).await;
+    }
+}
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum TtsVoice {
@@ -137,6 +254,7 @@ pub async fn speak_text_for_user(
     ctx: &Context,
     cfg: &Config,
     store: &StateStore,
+    tracker: &VoiceTracker,
     user_id: UserId,
     raw_text: &str,
 ) -> Result<(GuildId, ChannelId)> {
@@ -168,6 +286,8 @@ pub async fn speak_text_for_user(
         .join(guild_id, channel_id)
         .await
         .map_err(|e| BotError::Voice(format!("Не удалось зайти в голосовой канал: {e}")))?;
+
+    tracker.touch(guild_id).await;
 
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -209,6 +329,8 @@ pub async fn speak_text_for_user(
         let source = SongbirdFile::new(out_path.clone());
         call.enqueue_input(source.into()).await;
     }
+
+    tracker.touch(guild_id).await;
 
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(TTS_TEMP_FILE_TTL_SECS)).await;

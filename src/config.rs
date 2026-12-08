@@ -20,6 +20,7 @@ pub struct Config {
     pub edge_tts_bin: String,
     pub tts_timeout_secs: u64,
     pub tts_max_chars: usize,
+    pub tts_idle_timeout_secs: u64,
 }
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -46,6 +47,7 @@ impl Config {
             edge_tts_bin: env::var("EDGE_TTS_BIN").unwrap_or_else(|_| "edge-tts".into()),
             tts_timeout_secs: env_parse("TTS_TIMEOUT_SECS", 12),
             tts_max_chars: env_parse("TTS_MAX_CHARS", 500),
+            tts_idle_timeout_secs: env_parse("TTS_IDLE_TIMEOUT_SECS", 900),
         }
     }
 }
