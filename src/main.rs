@@ -22,6 +22,7 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() -> error::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
@@ -115,4 +116,5 @@ async fn wait_for_shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
 
