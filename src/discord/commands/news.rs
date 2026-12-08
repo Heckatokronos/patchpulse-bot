@@ -1,0 +1,191 @@
+use crate::discord::interactions::{build_lfg_components, build_lfg_embed};
+use crate::discord::publisher::DiscordPublisher;
+use crate::discord::Context;
+use crate::error::BotError;
+use crate::storage::LolNewsFilter;
+use serenity::all::{CreateEmbed, CreateEmbedFooter};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum NewsTarget {
+    #[name = "Все игры (LoL + Deadlock + CS2)"]
+    All,
+    #[name = "League of Legends"]
+    Lol,
+    #[name = "Deadlock"]
+    Deadlock,
+    #[name = "Counter-Strike 2"]
+    Cs2,
+}
+
+/// Принудительно проверить или перевыгрузить последние новости
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_permissions = "ADMINISTRATOR"
+)]
+pub async fn news(
+    ctx: Context<'_>,
+    #[description = "Какие новости проверить (по умолчанию: все)"] game: Option<NewsTarget>,
+    #[description = "Очистить кэш просмотренных новостей для этого сервера (по умолчанию: нет)"]
+    reset_cache: Option<bool>,
+) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+
+    let guild_id = ctx.guild_id().expect("Команда только для сервера");
+    let Some(settings) = ctx.data().store.guild_settings(guild_id).await else {
+        ctx.say("Сначала привяжите каналы через `/setup`.").await?;
+        return Ok(());
+    };
+
+    let reset = reset_cache.unwrap_or(false);
+    if reset {
+        ctx.data().store.clear_seen_news(guild_id).await?;
+    }
+
+    let limit = ctx.data().cfg.news_fetch_limit;
+    let target = game.unwrap_or(NewsTarget::All);
+    let publisher = DiscordPublisher::new(ctx.serenity_context().http.as_ref());
+    let interactions = &ctx.data().interactions;
+    let mut lol_sent = 0usize;
+    let mut deadlock_sent = 0usize;
+    let mut cs2_sent = 0usize;
+
+    if matches!(target, NewsTarget::All | NewsTarget::Lol) && settings.lol_channel.is_some() {
+        let articles = ctx.data().riot.fetch_latest_news(limit).await?;
+        for article in articles.into_iter().rev() {
+            if settings.lol_news_filter == LolNewsFilter::PatchAndDevOnly
+                && !article.category.is_patch_or_dev()
+            {
+                continue;
+            }
+            if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
+                continue;
+            }
+            publisher
+                .publish_news(&settings, &article, interactions)
+                .await?;
+            ctx.data().store.mark_news_seen(guild_id, article.url).await?;
+            lol_sent += 1;
+        }
+    }
+
+    if matches!(target, NewsTarget::All | NewsTarget::Deadlock)
+        && settings.deadlock_channel.is_some()
+    {
+        let articles = ctx.data().deadlock.fetch_latest_news(limit).await?;
+        for article in articles.into_iter().rev() {
+            if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
+                continue;
+            }
+            publisher
+                .publish_news(&settings, &article, interactions)
+                .await?;
+            ctx.data().store.mark_news_seen(guild_id, article.url).await?;
+            deadlock_sent += 1;
+        }
+    }
+
+    if matches!(target, NewsTarget::All | NewsTarget::Cs2) && settings.cs2_channel.is_some() {
+        let articles = ctx.data().cs2.fetch_latest_news(limit).await?;
+        for article in articles.into_iter().rev() {
+            if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
+                continue;
+            }
+            publisher
+                .publish_news(&settings, &article, interactions)
+                .await?;
+            ctx.data().store.mark_news_seen(guild_id, article.url).await?;
+            cs2_sent += 1;
+        }
+    }
+
+    let cache_note = if reset {
+        " (кэш этого сервера очищен)"
+    } else {
+        ""
+    };
+    ctx.say(format!(
+        "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** LoL, **{deadlock_sent}** Deadlock и **{cs2_sent}** CS2."
+    ))
+    .await?;
+
+    Ok(())
+}
+
+/// Создать интерактивную карточку сбора команды на Clash по ролям
+#[poise::command(slash_command, guild_only)]
+pub async fn clash_lfg(
+    ctx: Context<'_>,
+    #[description = "Название турнира или день (необязательно)"] title: Option<String>,
+) -> Result<(), BotError> {
+    let cup_name = match title {
+        Some(t) if !t.trim().is_empty() => t,
+        _ => match ctx.data().riot.fetch_upcoming_clash().await {
+            Ok(events) if !events.is_empty() => events[0].cup_title.clone(),
+            _ => "Ближайший турнир Clash".to_string(),
+        },
+    };
+
+    let embed = build_lfg_embed(&cup_name, &HashMap::new());
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(build_lfg_components()),
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Показать текущую бесплатную ротацию чемпионов LoL
+#[poise::command(slash_command)]
+pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
+    ctx.defer().await?;
+    let rot = ctx.data().riot.fetch_champion_rotation().await?;
+
+    let embed = CreateEmbed::new()
+        .title("🔄 Бесплатная ротация чемпионов League of Legends")
+        .field(
+            format!("Основной пул ({}):", rot.free_champions.len()),
+            rot.free_champions.join(", "),
+            false,
+        )
+        .field(
+            format!("Для новичков (до {} уровня):", rot.max_new_player_level),
+            rot.new_player_champions.join(", "),
+            false,
+        )
+        .color(0xC89B3C)
+        .footer(CreateEmbedFooter::new("League of Legends • Data Dragon"));
+
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+/// Показать ближайшие турниры Clash
+#[poise::command(slash_command)]
+pub async fn clash(ctx: Context<'_>) -> Result<(), BotError> {
+    ctx.defer().await?;
+    let events = ctx.data().riot.fetch_upcoming_clash().await?;
+
+    if events.is_empty() {
+        ctx.say("Сейчас в расписании нет предстоящих турниров Clash.").await?;
+        return Ok(());
+    }
+
+    let lines: Vec<String> = events
+        .iter()
+        .map(|e| {
+            format!(
+                "• **{}** — старт <t:{}:F> (<t:{}:R>)",
+                e.cup_title,
+                e.start_time.timestamp(),
+                e.start_time.timestamp()
+            )
+        })
+        .collect();
+
+    ctx.say(lines.join("\n")).await?;
+    Ok(())
+}

@@ -3,7 +3,7 @@ pub mod news;
 pub mod rotation;
 pub mod status;
 
-use crate::error::{BotError, Result};
+use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS}; use crate::error::{BotError, Result};
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -25,8 +25,8 @@ pub struct RiotClient {
 impl RiotClient {
     pub fn new(api_key: String, platform: String, news_locale: String) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent("PatchPulseBot/0.4")
-            .timeout(Duration::from_secs(15))
+            .user_agent(APP_USER_AGENT)
+            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
             .build()
             .expect("Failed to build reqwest client");
 
@@ -60,7 +60,7 @@ impl RiotClient {
     pub(crate) async fn get_text_with_retry(&self, url: &str, with_api_key: bool) -> Result<String> {
         let mut last_err = None;
 
-        for attempt in 0..3u64 {
+        for attempt in 0..HTTP_MAX_RETRIES {
             let mut req = self.http.get(url);
             if with_api_key {
                 req = req.header("X-Riot-Token", &self.api_key);
@@ -81,7 +81,7 @@ impl RiotClient {
                         });
                     }
                     if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-                        && attempt < 2
+                        && attempt + 1 < HTTP_MAX_RETRIES
                     {
                         sleep(Duration::from_secs(1 << attempt)).await;
                         continue;
@@ -90,7 +90,7 @@ impl RiotClient {
                 }
                 Err(e) => {
                     last_err = Some(e);
-                    if attempt < 2 {
+                    if attempt + 1 < HTTP_MAX_RETRIES {
                         sleep(Duration::from_secs(1 << attempt)).await;
                     }
                 }
@@ -106,3 +106,4 @@ impl RiotClient {
             .map_err(|e| BotError::Parse(format!("Ошибка JSON ({e}) для {url}: {body}")))
     }
 }
+

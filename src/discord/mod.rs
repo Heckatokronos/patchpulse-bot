@@ -3,6 +3,7 @@ pub mod interactions;
 pub mod publisher;
 pub mod tts;
 
+use crate::config::Config;
 use crate::error::BotError;
 use crate::models::BotMetrics;
 use crate::providers::cs2::Cs2Client;
@@ -18,6 +19,7 @@ use tokio::time::{interval, Duration};
 use tracing::{error, info};
 
 pub struct AppState {
+    pub cfg: Arc<Config>,
     pub riot: Arc<RiotClient>,
     pub deadlock: Arc<DeadlockClient>,
     pub cs2: Arc<Cs2Client>,
@@ -29,6 +31,7 @@ pub struct AppState {
 pub type Context<'a> = poise::Context<'a, AppState, BotError>;
 
 pub struct ComponentHandler {
+    pub cfg: Arc<Config>,
     pub store: Arc<StateStore>,
     pub interactions: Arc<InteractionStore>,
     pub metrics: Arc<BotMetrics>,
@@ -46,10 +49,11 @@ impl EventHandler for ComponentHandler {
         }
 
         let metrics = Arc::clone(&self.metrics);
+        let rotate_secs = self.cfg.presence_rotate_secs;
         let mut shutdown_rx = self.shutdown_rx.clone();
 
         tokio::spawn(async move {
-            let mut ticker = interval(Duration::from_secs(45));
+            let mut ticker = interval(Duration::from_secs(rotate_secs));
             let mut idx = 0usize;
 
             loop {
@@ -80,7 +84,9 @@ impl EventHandler for ComponentHandler {
             return;
         }
 
-        match tts::speak_text_for_user(&ctx, &self.store, msg.author.id, &msg.content).await {
+        match tts::speak_text_for_user(&ctx, &self.cfg, &self.store, msg.author.id, &msg.content)
+            .await
+        {
             Ok((_, ch_id)) => {
                 let _ = msg.react(&ctx.http, '🔊').await;
                 info!("TTS из ЛС от {} озвучен в канале {ch_id}", msg.author.name);
@@ -105,18 +111,7 @@ impl EventHandler for ComponentHandler {
 pub fn build_framework(state: AppState) -> poise::Framework<AppState, BotError> {
     poise::Framework::builder()
         .options(poise::FrameworkOptions {
-            commands: vec![
-                commands::setup(),
-                commands::news(),
-                commands::clash(),
-                commands::clash_lfg(),
-                commands::rotation(),
-                commands::status(),
-                commands::health(),
-                commands::voice(),
-                commands::say(),
-                commands::leave(),
-            ],
+            commands: commands::all_commands(),
             ..Default::default()
         })
         .setup(|ctx, _ready, framework| {

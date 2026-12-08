@@ -1,6 +1,6 @@
 pub mod news;
 
-use crate::error::{BotError, Result};
+use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS}; use crate::error::{BotError, Result};
 use reqwest::{Client, StatusCode};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -13,8 +13,8 @@ pub struct DeadlockClient {
 impl DeadlockClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .user_agent("PatchPulseBot/0.3")
-            .timeout(Duration::from_secs(15))
+            .user_agent(APP_USER_AGENT)
+            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
             .build()
             .expect("Не удалось создать HTTP клиент для Deadlock");
 
@@ -24,7 +24,7 @@ impl DeadlockClient {
     pub(crate) async fn get_text_with_retry(&self, url: &str) -> Result<String> {
         let mut last_err = None;
 
-        for attempt in 0..3u64 {
+        for attempt in 0..HTTP_MAX_RETRIES {
             match self.http.get(url).send().await {
                 Ok(resp) => {
                     let status = resp.status();
@@ -33,7 +33,7 @@ impl DeadlockClient {
                         return Ok(body);
                     }
                     if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-                        && attempt < 2
+                        && attempt + 1 < HTTP_MAX_RETRIES
                     {
                         sleep(Duration::from_secs(1 << attempt)).await;
                         continue;
@@ -42,7 +42,7 @@ impl DeadlockClient {
                 }
                 Err(e) => {
                     last_err = Some(e);
-                    if attempt < 2 {
+                    if attempt + 1 < HTTP_MAX_RETRIES {
                         sleep(Duration::from_secs(1 << attempt)).await;
                     }
                 }
@@ -58,3 +58,4 @@ impl Default for DeadlockClient {
         Self::new()
     }
 }
+

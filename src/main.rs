@@ -6,7 +6,7 @@ mod providers;
 mod storage;
 mod worker;
 
-use config::Config;
+use config::{Config, APP_VERSION};
 use discord::interactions::InteractionStore;
 use discord::{build_framework, AppState, ComponentHandler};
 use models::BotMetrics;
@@ -30,7 +30,7 @@ async fn main() -> error::Result<()> {
         .init();
 
     let cfg = Arc::new(Config::from_env());
-    let store = Arc::new(storage::StateStore::load("state.json").await);
+    let store = Arc::new(storage::StateStore::load(&cfg.state_path).await);
     let riot = Arc::new(RiotClient::new(
         cfg.riot_api_key.clone(),
         cfg.riot_platform.clone(),
@@ -44,6 +44,7 @@ async fn main() -> error::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let framework = build_framework(AppState {
+        cfg: Arc::clone(&cfg),
         riot: Arc::clone(&riot),
         deadlock: Arc::clone(&deadlock),
         cs2: Arc::clone(&cs2),
@@ -60,6 +61,7 @@ async fn main() -> error::Result<()> {
     let mut client = ClientBuilder::new(&cfg.discord_token, intents)
         .framework(framework)
         .event_handler(ComponentHandler {
+            cfg: Arc::clone(&cfg),
             store: Arc::clone(&store),
             interactions: Arc::clone(&interactions),
             metrics: Arc::clone(&metrics),
@@ -91,7 +93,7 @@ async fn main() -> error::Result<()> {
         shard_manager.shutdown_all().await;
     });
 
-    info!("Запуск PatchPulse v0.5.0...");
+    info!("Запуск PatchPulse v{APP_VERSION}...");
     client.start().await?;
     let _ = poller_handle.await;
     info!("PatchPulse корректно остановлен.");
@@ -116,5 +118,3 @@ async fn wait_for_shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
-
-

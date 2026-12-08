@@ -1,3 +1,4 @@
+use crate::config::Config;
 use crate::error::{BotError, Result};
 use crate::storage::StateStore;
 use serenity::all::{ChannelId, Context, GuildId, UserId};
@@ -6,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::process::Command;
+
+const TTS_RETRY_DELAY_MS: u64 = 400;
+const TTS_TEMP_FILE_TTL_SECS: u64 = 45;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum TtsVoice {
@@ -20,7 +24,7 @@ pub enum TtsVoice {
 }
 
 impl TtsVoice {
-    pub fn edge_id(self) -> &'static str {
+    pub const fn edge_id(self) -> &'static str {
         match self {
             Self::DmitryRu => "ru-RU-DmitryNeural",
             Self::SvetlanaRu => "ru-RU-SvetlanaNeural",
@@ -29,7 +33,7 @@ impl TtsVoice {
         }
     }
 
-    pub fn display_name(self) -> &'static str {
+    pub const fn display_name(self) -> &'static str {
         match self {
             Self::DmitryRu => "Дмитрий (RU)",
             Self::SvetlanaRu => "Светлана (RU)",
@@ -96,26 +100,32 @@ fn resolve_effective_voice(configured_voice: &str, text: &str) -> String {
     let has_latin = text.chars().any(|c| c.is_ascii_alphabetic());
 
     if !has_cyrillic && has_latin && configured_voice.starts_with("ru-RU-") {
-        return "en-US-ChristopherNeural".to_string();
+        return TtsVoice::ChristopherEn.edge_id().to_string();
     }
     if has_cyrillic && configured_voice.starts_with("en-US-") {
-        return "ru-RU-DmitryNeural".to_string();
+        return TtsVoice::DmitryRu.edge_id().to_string();
     }
     configured_voice.to_string()
 }
 
-async fn run_edge_tts(voice: &str, text: &str, out_path: &Path) -> std::result::Result<(), String> {
-    let mut cmd = Command::new("edge-tts");
+async fn run_edge_tts(
+    bin: &str,
+    timeout_secs: u64,
+    voice: &str,
+    text: &str,
+    out_path: &Path,
+) -> std::result::Result<(), String> {
+    let mut cmd = Command::new(bin);
     cmd.arg(format!("--voice={voice}"))
         .arg(format!("--text={text}"))
         .arg("--write-media")
         .arg(out_path)
         .kill_on_drop(true);
 
-    let output = tokio::time::timeout(Duration::from_secs(12), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
-        .map_err(|_| "Таймаут ожидания ответа от edge-tts (12 сек)".to_string())?
-        .map_err(|e| format!("Не удалось запустить edge-tts: {e}"))?;
+        .map_err(|_| format!("Таймаут ожидания ответа от {bin} ({timeout_secs} сек)"))?
+        .map_err(|e| format!("Не удалось запустить {bin}: {e}"))?;
 
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
@@ -125,6 +135,7 @@ async fn run_edge_tts(voice: &str, text: &str, out_path: &Path) -> std::result::
 
 pub async fn speak_text_for_user(
     ctx: &Context,
+    cfg: &Config,
     store: &StateStore,
     user_id: UserId,
     raw_text: &str,
@@ -133,10 +144,11 @@ pub async fn speak_text_for_user(
     if text.is_empty() {
         return Err(BotError::Voice("Текст для озвучки пуст.".into()));
     }
-    if text.chars().count() > 500 {
-        return Err(BotError::Voice(
-            "Сообщение слишком длинное (максимум 500 символов за раз).".into(),
-        ));
+    if text.chars().count() > cfg.tts_max_chars {
+        return Err(BotError::Voice(format!(
+            "Сообщение слишком длинное (максимум {} символов за раз).",
+            cfg.tts_max_chars
+        )));
     }
 
     let (guild_id, channel_id) = find_user_voice_channel(ctx, user_id).ok_or_else(|| {
@@ -163,15 +175,25 @@ pub async fn speak_text_for_user(
         .as_nanos();
     let out_path: PathBuf = std::env::temp_dir().join(format!("patchpulse_tts_{ts}.mp3"));
 
-    if let Err(first_err) = run_edge_tts(&voice_id, text, &out_path).await {
+    if let Err(first_err) =
+        run_edge_tts(&cfg.edge_tts_bin, cfg.tts_timeout_secs, &voice_id, text, &out_path).await
+    {
         if first_err.contains("NoAudioReceived") || first_err.contains("Таймаут") {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
             let retry_text = if text.ends_with(['.', '!', '?']) {
                 text.to_string()
             } else {
                 format!("{text}.")
             };
-            if let Err(second_err) = run_edge_tts(&voice_id, &retry_text, &out_path).await {
+            if let Err(second_err) = run_edge_tts(
+                &cfg.edge_tts_bin,
+                cfg.tts_timeout_secs,
+                &voice_id,
+                &retry_text,
+                &out_path,
+            )
+            .await
+            {
                 let _ = fs::remove_file(&out_path).await;
                 return Err(BotError::Voice(format!("Ошибка edge-tts: {second_err}")));
             }
@@ -189,11 +211,9 @@ pub async fn speak_text_for_user(
     }
 
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        tokio::time::sleep(Duration::from_secs(TTS_TEMP_FILE_TTL_SECS)).await;
         let _ = fs::remove_file(&out_path).await;
     });
 
     Ok((guild_id, channel_id))
 }
-
-

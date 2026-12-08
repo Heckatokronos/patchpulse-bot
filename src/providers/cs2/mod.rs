@@ -1,6 +1,6 @@
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
-use crate::providers::deadlock::news::clean_snippet;
+use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS}; use crate::providers::text::clean_rich_text;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::time::Duration;
@@ -44,8 +44,8 @@ pub struct Cs2Client {
 impl Cs2Client {
     pub fn new() -> Self {
         let http = Client::builder()
-            .user_agent("PatchPulseBot/0.4")
-            .timeout(Duration::from_secs(15))
+            .user_agent(APP_USER_AGENT)
+            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
             .build()
             .expect("Не удалось создать HTTP клиент для CS2");
 
@@ -55,7 +55,7 @@ impl Cs2Client {
     async fn get_text_with_retry(&self, url: &str) -> Result<String> {
         let mut last_err = None;
 
-        for attempt in 0..3u64 {
+        for attempt in 0..HTTP_MAX_RETRIES {
             match self.http.get(url).send().await {
                 Ok(resp) => {
                     let status = resp.status();
@@ -64,7 +64,7 @@ impl Cs2Client {
                         return Ok(body);
                     }
                     if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-                        && attempt < 2
+                        && attempt + 1 < HTTP_MAX_RETRIES
                     {
                         sleep(Duration::from_secs(1 << attempt)).await;
                         continue;
@@ -73,7 +73,7 @@ impl Cs2Client {
                 }
                 Err(e) => {
                     last_err = Some(e);
-                    if attempt < 2 {
+                    if attempt + 1 < HTTP_MAX_RETRIES {
                         sleep(Duration::from_secs(1 << attempt)).await;
                     }
                 }
@@ -112,8 +112,8 @@ impl Cs2Client {
                 category: NewsCategory::from_title_and_url(&i.title, &i.url),
                 url: i.url,
                 title: i.title,
-                description: clean_snippet(&i.contents, 1400),
-                full_description: clean_snippet(&i.contents, 3900),
+                description: clean_rich_text(&i.contents, 1400, true, false),
+                full_description: clean_rich_text(&i.contents, 3900, true, false),
                 image_url: None,
             })
             .collect();
@@ -127,3 +127,4 @@ impl Default for Cs2Client {
         Self::new()
     }
 }
+

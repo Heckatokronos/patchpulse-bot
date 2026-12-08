@@ -1,3 +1,7 @@
+pub const READ_ARTICLE_PREFIX: &str = READ_ARTICLE_PREFIX;
+pub const LFG_PREFIX: &str = LFG_PREFIX;
+pub const LFG_ACTION_LEAVE: &str = "leave";
+pub const LFG_TITLE_PREFIX: &str = LFG_TITLE_PREFIX;
 use crate::error::Result;
 use serenity::all::{
     ButtonStyle, ComponentInteraction, Context, CreateActionRow, CreateButton, CreateEmbed,
@@ -115,7 +119,7 @@ pub fn build_lfg_embed(title: &str, slots: &HashMap<ClashRole, UserId>) -> Creat
     };
 
     CreateEmbed::new()
-        .title(format!("⚔️ Сбор команды на Clash: {title}"))
+        .title(format!("{LFG_TITLE_PREFIX}{title}"))
         .description(format!("{}{status_line}", lines.join("\n")))
         .color(if filled == 5 { 0x57F287 } else { 0x0AC8B9 })
         .footer(CreateEmbedFooter::new(format!(
@@ -125,24 +129,24 @@ pub fn build_lfg_embed(title: &str, slots: &HashMap<ClashRole, UserId>) -> Creat
 
 pub fn build_lfg_components() -> Vec<CreateActionRow> {
     let row1 = CreateActionRow::Buttons(vec![
-        CreateButton::new("pp_lfg:top")
+        CreateButton::new(format!("{LFG_PREFIX}{}", ClashRole::Top.code()))
             .label("Top")
             .style(ButtonStyle::Secondary),
-        CreateButton::new("pp_lfg:jgl")
+        CreateButton::new(format!("{LFG_PREFIX}{}", ClashRole::Jungle.code()))
             .label("Jungle")
             .style(ButtonStyle::Secondary),
-        CreateButton::new("pp_lfg:mid")
+        CreateButton::new(format!("{LFG_PREFIX}{}", ClashRole::Mid.code()))
             .label("Mid")
             .style(ButtonStyle::Secondary),
-        CreateButton::new("pp_lfg:bot")
+        CreateButton::new(format!("{LFG_PREFIX}{}", ClashRole::Bot.code()))
             .label("Bot")
             .style(ButtonStyle::Secondary),
-        CreateButton::new("pp_lfg:sup")
+        CreateButton::new(format!("{LFG_PREFIX}{}", ClashRole::Support.code()))
             .label("Support")
             .style(ButtonStyle::Secondary),
     ]);
 
-    let row2 = CreateActionRow::Buttons(vec![CreateButton::new("pp_lfg:leave")
+    let row2 = CreateActionRow::Buttons(vec![CreateButton::new(format!("{LFG_PREFIX}{LFG_ACTION_LEAVE}"))
         .label("Покинуть состав")
         .style(ButtonStyle::Danger)]);
 
@@ -178,7 +182,7 @@ pub async fn handle_component_interaction(
 ) -> Result<()> {
     let custom_id = interaction.data.custom_id.as_str();
 
-    if let Some(article_id) = custom_id.strip_prefix("pp_read:") {
+    if let Some(article_id) = custom_id.strip_prefix(READ_ARTICLE_PREFIX) {
         let response = match store.get_article(article_id).await {
             Some((title, full_text)) => CreateInteractionResponseMessage::new()
                 .embed(
@@ -199,14 +203,14 @@ pub async fn handle_component_interaction(
         return Ok(());
     }
 
-    if let Some(action) = custom_id.strip_prefix("pp_lfg:") {
+    if let Some(action) = custom_id.strip_prefix(LFG_PREFIX) {
         let Some(embed) = interaction.message.embeds.first() else {
             return Ok(());
         };
         let title = embed
             .title
             .as_deref()
-            .and_then(|t| t.strip_prefix("⚔️ Сбор команды на Clash: "))
+            .and_then(|t| t.strip_prefix(LFG_TITLE_PREFIX))
             .unwrap_or("Турнир Clash")
             .to_string();
 
@@ -214,7 +218,7 @@ pub async fn handle_component_interaction(
         let mut slots = parse_slots_from_description(desc);
         let user_id = interaction.user.id;
 
-        if action == "leave" {
+        if action == LFG_ACTION_LEAVE {
             slots.retain(|_, uid| *uid != user_id);
         } else if let Some(role) = ClashRole::from_code(action) {
             match slots.get(&role).copied() {
@@ -256,5 +260,6 @@ pub async fn handle_component_interaction(
 
     Ok(())
 }
+
 
 

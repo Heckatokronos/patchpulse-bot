@@ -1,6 +1,6 @@
 use super::RiotClient;
 use crate::error::{BotError, Result};
-use crate::models::{Game, NewsArticle, NewsCategory};
+use crate::models::{Game, NewsArticle, NewsCategory}; use crate::providers::text::{clean_rich_text, is_ui_boilerplate};
 use serde_json::Value;
 
 impl RiotClient {
@@ -52,14 +52,14 @@ impl RiotClient {
         }
 
         let combined = paragraphs.join("\n\n");
-        let short_clean = clean_html_text(&combined, 900);
+        let short_clean = clean_rich_text(&combined, 900, false, true);
         if !short_clean.is_empty() {
-            let full_clean = clean_html_text(&combined, 3900);
+            let full_clean = clean_rich_text(&combined, 3900, false, true);
             return Ok((short_clean, full_clean));
         }
 
         if let Some(meta) = extract_meta_description(&html) {
-            let clean_meta = clean_html_text(&meta, 900);
+            let clean_meta = clean_rich_text(&meta, 900, false, true);
             return Ok((clean_meta.clone(), clean_meta));
         }
 
@@ -101,7 +101,7 @@ fn extract_articles(val: &Value, out: &mut Vec<NewsArticle>) {
                         .unwrap_or("");
 
                     if !out.iter().any(|a| a.url == full_url) {
-                        let cleaned = clean_html_text(desc, 900);
+                        let cleaned = clean_rich_text(desc, 900, false, true);
                         out.push(NewsArticle {
                             game: Game::LeagueOfLegends,
                             category: NewsCategory::from_title_and_url(title, &full_url),
@@ -130,125 +130,4 @@ fn extract_articles(val: &Value, out: &mut Vec<NewsArticle>) {
     }
 }
 
-fn is_ui_boilerplate(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    lower.contains("не помните свое имя пользователя")
-        || lower.contains("помощи при входе в учетную запись")
-        || lower.contains("can't sign in")
-        || lower.contains("учетную запись riot")
-        || lower.contains("политика конфиденциальности")
-        || lower.contains("условия оказания услуг")
-}
 
-fn collect_body_html(val: &Value, out: &mut Vec<String>) {
-    if out.iter().map(|s| s.len()).sum::<usize>() > 8000 {
-        return;
-    }
-    match val {
-        Value::Object(map) => {
-            if let Some(body) = map.get("body").and_then(|v| v.as_str()) {
-                if (body.contains("<p") || body.contains("<li")) && !is_ui_boilerplate(body) {
-                    out.push(body.to_string());
-                }
-            }
-            for v in map.values() {
-                collect_body_html(v, out);
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                collect_body_html(v, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn extract_meta_description(html: &str) -> Option<String> {
-    for needle in [
-        r#"property="og:description" content=""#,
-        r#"name="description" content=""#,
-    ] {
-        if let Some(pos) = html.find(needle) {
-            let rest = &html[pos + needle.len()..];
-            if let Some(end) = rest.find('"') {
-                return Some(rest[..end].to_string());
-            }
-        }
-    }
-    None
-}
-
-pub fn clean_html_text(raw: &str, max_chars: usize) -> String {
-    let pre = raw
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("</p>", "\n\n")
-        .replace("</li>", "\n")
-        .replace("<li>", "\n• ")
-        .replace("&nbsp;", " ")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&#39;", "'");
-
-    let mut stripped = String::with_capacity(pre.len());
-    let mut in_tag = false;
-    for ch in pre.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => stripped.push(ch),
-            _ => {}
-        }
-    }
-
-    let lines: Vec<String> = stripped
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty() && !is_ui_boilerplate(l))
-        .map(|l| {
-            if let Some(rest) = l.strip_prefix("• - ") {
-                format!("• {rest}")
-            } else if let Some(rest) = l.strip_prefix("• – ") {
-                format!("• {rest}")
-            } else if let Some(rest) = l.strip_prefix("- ") {
-                format!("• {rest}")
-            } else {
-                l
-            }
-        })
-        .collect();
-
-    let joined = lines.join("\n");
-    if joined.chars().count() <= max_chars {
-        return joined;
-    }
-
-    let mut cut = String::new();
-    for line in &lines {
-        let next_len = if cut.is_empty() {
-            line.chars().count()
-        } else {
-            cut.chars().count() + 1 + line.chars().count()
-        };
-        if next_len > max_chars {
-            break;
-        }
-        if !cut.is_empty() {
-            cut.push('\n');
-        }
-        cut.push_str(line);
-    }
-
-    if !cut.is_empty() {
-        format!("{cut}\n…")
-    } else {
-        let truncated: String = joined.chars().take(max_chars).collect();
-        let trimmed = truncated
-            .rfind(' ')
-            .map(|idx| &truncated[..idx])
-            .unwrap_or(&truncated);
-        format!("{}…", trimmed.trim_end())
-    }
-}

@@ -1,12 +1,32 @@
 use dotenvy::dotenv;
 use std::env;
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_USER_AGENT: &str = concat!("PatchPulseBot/", env!("CARGO_PKG_VERSION"));
+pub const HTTP_TIMEOUT_SECS: u64 = 15;
+pub const HTTP_MAX_RETRIES: u64 = 3;
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub discord_token: String,
     pub riot_api_key: String,
     pub riot_platform: String,
     pub news_locale: String,
+    pub state_path: String,
     pub poll_interval_secs: u64,
+    pub presence_rotate_secs: u64,
+    pub news_fetch_limit: usize,
+    pub clash_remind_mins: i64,
+    pub edge_tts_bin: String,
+    pub tts_timeout_secs: u64,
+    pub tts_max_chars: usize,
+}
+
+fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
 }
 
 impl Config {
@@ -18,10 +38,14 @@ impl Config {
             riot_api_key: env::var("RIOT_API_KEY").expect("RIOT_API_KEY не задан в .env"),
             riot_platform: env::var("RIOT_PLATFORM").unwrap_or_else(|_| "ru".into()),
             news_locale: env::var("RIOT_NEWS_LOCALE").unwrap_or_else(|_| "ru-ru".into()),
-            poll_interval_secs: env::var("POLL_INTERVAL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(300),
+            state_path: env::var("STATE_PATH").unwrap_or_else(|_| "state.json".into()),
+            poll_interval_secs: env_parse("POLL_INTERVAL_SECS", 300),
+            presence_rotate_secs: env_parse("PRESENCE_ROTATE_SECS", 45),
+            news_fetch_limit: env_parse("NEWS_FETCH_LIMIT", 5),
+            clash_remind_mins: env_parse("CLASH_REMIND_MINS", 35),
+            edge_tts_bin: env::var("EDGE_TTS_BIN").unwrap_or_else(|_| "edge-tts".into()),
+            tts_timeout_secs: env_parse("TTS_TIMEOUT_SECS", 12),
+            tts_max_chars: env_parse("TTS_MAX_CHARS", 500),
         }
     }
 }

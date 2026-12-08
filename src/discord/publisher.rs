@@ -1,4 +1,4 @@
-use super::interactions::InteractionStore;
+use super::interactions::{InteractionStore, READ_ARTICLE_PREFIX};
 use crate::error::Result;
 use crate::models::{AlertSeverity, ClashPhaseEvent, Game, NewsArticle, StatusAlert};
 use crate::storage::GuildSettings;
@@ -174,7 +174,7 @@ impl<'a> DiscordPublisher<'a> {
             let article_id = interactions
                 .put_article(article.title.clone(), article.full_description.clone())
                 .await;
-            let btn = CreateButton::new(format!("pp_read:{article_id}"))
+            let btn = CreateButton::new(format!("{READ_ARTICLE_PREFIX}{article_id}"))
                 .label("Читать полностью")
                 .style(ButtonStyle::Secondary);
             msg = msg.components(vec![CreateActionRow::Buttons(vec![btn])]);
@@ -200,3 +200,4 @@ impl<'a> DiscordPublisher<'a> {
         Ok(())
     }
 }
+

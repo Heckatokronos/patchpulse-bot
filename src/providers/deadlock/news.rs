@@ -1,6 +1,6 @@
 use super::DeadlockClient;
 use crate::error::{BotError, Result};
-use crate::models::{Game, NewsArticle, NewsCategory};
+use crate::models::{Game, NewsArticle, NewsCategory}; use crate::providers::text::clean_rich_text;
 use serde::Deserialize;
 
 const DEADLOCK_APP_ID: u32 = 1422450;
@@ -64,8 +64,8 @@ impl DeadlockClient {
                 category: NewsCategory::PatchNotes,
                 url,
                 title,
-                description: clean_snippet(&raw_desc, 1400),
-                full_description: clean_snippet(&raw_desc, 3900),
+                description: clean_rich_text(&raw_desc, 1400, true, false),
+                full_description: clean_rich_text(&raw_desc, 3900, true, false),
                 image_url: None,
             });
         }
@@ -90,8 +90,8 @@ impl DeadlockClient {
                 category: NewsCategory::from_title_and_url(&i.title, &i.url),
                 url: i.url,
                 title: i.title,
-                description: clean_snippet(&i.contents, 1400),
-                full_description: clean_snippet(&i.contents, 3900),
+                description: clean_rich_text(&i.contents, 1400, true, false),
+                full_description: clean_rich_text(&i.contents, 3900, true, false),
                 image_url: None,
             })
             .collect();
@@ -107,81 +107,4 @@ fn child_text(node: roxmltree::Node, tag: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
-    let pre = raw
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("</p>", "\n\n")
-        .replace("</div>", "\n")
-        .replace("</li>", "\n")
-        .replace("<li>", "\n• ")
-        .replace("[*]", "\n• ")
-        .replace("&nbsp;", " ")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&#39;", "'")
-        .replace("&#10;", "\n");
 
-    let mut out = String::with_capacity(pre.len());
-    let mut in_tag = false;
-    let mut in_bbcode = false;
-
-    for ch in pre.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            '[' => in_bbcode = true,
-            ']' => in_bbcode = false,
-            _ if !in_tag && !in_bbcode => out.push(ch),
-            _ => {}
-        }
-    }
-
-    let lines: Vec<String> = out
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            if let Some(rest) = l.strip_prefix("-- ") {
-                format!("  ◦ {rest}")
-            } else if let Some(rest) = l.strip_prefix("- ") {
-                format!("• {rest}")
-            } else {
-                l
-            }
-        })
-        .collect();
-
-    let joined = lines.join("\n");
-    if joined.chars().count() <= max_chars {
-        return joined;
-    }
-
-    let mut cut = String::new();
-    for line in &lines {
-        let next_len = if cut.is_empty() {
-            line.chars().count()
-        } else {
-            cut.chars().count() + 1 + line.chars().count()
-        };
-        if next_len > max_chars {
-            break;
-        }
-        if !cut.is_empty() {
-            cut.push('\n');
-        }
-        cut.push_str(line);
-    }
-
-    if !cut.is_empty() {
-        format!("{cut}\n…")
-    } else {
-        let truncated: String = joined.chars().take(max_chars).collect();
-        let trimmed = truncated
-            .rfind(' ')
-            .map(|idx| &truncated[..idx])
-            .unwrap_or(&truncated);
-        format!("{}…", trimmed.trim_end())
-    }
-}
