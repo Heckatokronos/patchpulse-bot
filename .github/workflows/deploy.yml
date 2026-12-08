@@ -9,6 +9,8 @@ permissions:
 
 env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CC_x86_64_unknown_linux_musl: "musl-gcc"
+  RUSTFLAGS: "-C link-arg=-lm"
 
 jobs:
   build:
