@@ -1,6 +1,7 @@
 use super::RiotClient;
 use crate::error::{BotError, Result};
-use crate::models::{Game, NewsArticle, NewsCategory}; use crate::providers::text::{clean_rich_text, is_ui_boilerplate};
+use crate::models::{Game, NewsArticle, NewsCategory};
+use crate::providers::text::{clean_rich_text, is_ui_boilerplate};
 use serde_json::Value;
 
 impl RiotClient {
@@ -130,4 +131,41 @@ fn extract_articles(val: &Value, out: &mut Vec<NewsArticle>) {
     }
 }
 
+fn collect_body_html(val: &Value, out: &mut Vec<String>) {
+    if out.iter().map(|s| s.len()).sum::<usize>() > 8000 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(body) = map.get("body").and_then(|v| v.as_str()) {
+                if (body.contains("<p") || body.contains("<li")) && !is_ui_boilerplate(body) {
+                    out.push(body.to_string());
+                }
+            }
+            for v in map.values() {
+                collect_body_html(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_body_html(v, out);
+            }
+        }
+        _ => {}
+    }
+}
 
+fn extract_meta_description(html: &str) -> Option<String> {
+    for needle in [
+        r#"property="og:description" content=""#,
+        r#"name="description" content=""#,
+    ] {
+        if let Some(pos) = html.find(needle) {
+            let rest = &html[pos + needle.len()..];
+            if let Some(end) = rest.find('"') {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}

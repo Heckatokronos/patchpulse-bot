@@ -1,7 +1,3 @@
-pub const READ_ARTICLE_PREFIX: &str = READ_ARTICLE_PREFIX;
-pub const LFG_PREFIX: &str = LFG_PREFIX;
-pub const LFG_ACTION_LEAVE: &str = "leave";
-pub const LFG_TITLE_PREFIX: &str = LFG_TITLE_PREFIX;
 use crate::error::Result;
 use serenity::all::{
     ButtonStyle, ComponentInteraction, Context, CreateActionRow, CreateButton, CreateEmbed,
@@ -9,6 +5,11 @@ use serenity::all::{
 };
 use std::collections::{HashMap, VecDeque};
 use tokio::sync::RwLock;
+
+pub const READ_ARTICLE_PREFIX: &str = "pp_read:";
+pub const LFG_PREFIX: &str = "pp_lfg:";
+pub const LFG_ACTION_LEAVE: &str = "leave";
+pub const LFG_TITLE_PREFIX: &str = "⚔️ Сбор команды на Clash: ";
 
 const MAX_FULL_ARTICLES: usize = 100;
 
@@ -146,9 +147,11 @@ pub fn build_lfg_components() -> Vec<CreateActionRow> {
             .style(ButtonStyle::Secondary),
     ]);
 
-    let row2 = CreateActionRow::Buttons(vec![CreateButton::new(format!("{LFG_PREFIX}{LFG_ACTION_LEAVE}"))
-        .label("Покинуть состав")
-        .style(ButtonStyle::Danger)]);
+    let row2 = CreateActionRow::Buttons(vec![
+        CreateButton::new(format!("{LFG_PREFIX}{LFG_ACTION_LEAVE}"))
+            .label("Покинуть состав")
+            .style(ButtonStyle::Danger),
+    ]);
 
     vec![row1, row2]
 }
@@ -260,6 +263,3 @@ pub async fn handle_component_interaction(
 
     Ok(())
 }
-
-
-
