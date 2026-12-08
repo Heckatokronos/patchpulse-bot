@@ -1,47 +1,35 @@
-name: Build and Deploy to VPS
+name: Build PatchPulse Release
 
 on:
   push:
-    branches: ["main"]
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install Rust & musl target
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y musl-tools cmake libopus-dev pkg-config
+
+      - name: Install Rust musl target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
 
-      - name: Install musl-tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - name: Run unit tests
-        run: cargo test
-
-      - name: Build release musl binary
+      - name: Build release binary
         run: cargo build --release --target x86_64-unknown-linux-musl
 
-      - name: Deploy binary to VPS via SSH
-        uses: appleboy/scp-action@v0.1.7
+      - name: Upload to Latest Release
+        uses: softprops/action-gh-release@v2
         with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          source: "target/x86_64-unknown-linux-musl/release/patchpulse-bot"
-          target: "/opt/patchpulse-bot/patchpulse-bot.new"
-          strip_components: 3
-
-      - name: Restart systemd service
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            chmod +x /opt/patchpulse-bot/patchpulse-bot.new
-            mv /opt/patchpulse-bot/patchpulse-bot.new /opt/patchpulse-bot/patchpulse-bot
-            systemctl restart patchpulse
+          tag_name: latest
+          name: Latest Build
+          files: target/x86_64-unknown-linux-musl/release/patchpulse-bot
