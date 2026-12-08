@@ -18,12 +18,14 @@ use songbird::SerenityInit;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::watch;
-use tracing::{info, Level};
+use tracing::info;
 
 #[tokio::main]
 async fn main() -> error::Result<()> {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
-        .with_max_level(Level::INFO)
+        .with_env_filter(env_filter)
         .init();
 
     let cfg = Arc::new(Config::from_env());
@@ -113,3 +115,4 @@ async fn wait_for_shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+

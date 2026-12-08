@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-poise = "0.6"
+poise = "0.7"
 serenity = { version = "0.12", default-features = false, features = [
     "client",
     "gateway",
@@ -15,20 +15,22 @@ serenity = { version = "0.12", default-features = false, features = [
     "rustls_backend",
     "builder",
 ] }
-songbird = { version = "0.4", default-features = false, features = [
+songbird = { version = "0.6", default-features = false, features = [
     "serenity",
     "gateway",
     "builtin-queue",
     "rustls",
     "driver",
+    "tungstenite",
 ] }
-symphonia = { version = "0.5", features = ["mp3", "isomp4", "aac", "pcm", "wav"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+symphonia = { version = "0.6", features = ["mp3", "isomp4", "aac", "pcm", "wav"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
 dotenvy = "0.15"
 thiserror = "2"
-roxmltree = "0.20"
+roxmltree = "0.21"
 tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
