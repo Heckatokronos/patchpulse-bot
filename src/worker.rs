@@ -15,6 +15,16 @@ use tokio::sync::watch;
 use tokio::time::{interval, Duration as TokioDuration};
 use tracing::{error, info, warn};
 
+fn truncate_status(prefix: &str, title: &str) -> String {
+    let full = format!("{prefix}{title}");
+    if full.chars().count() <= 90 {
+        full
+    } else {
+        let cut: String = full.chars().take(87).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_background_poller(
     http: Arc<Http>,
@@ -42,17 +52,23 @@ pub async fn run_background_poller(
         }
 
         let guilds = store.all_guild_settings().await;
-        if guilds.is_empty() {
-            info!("PatchPulse: нет настроенных серверов (выполните /setup в Discord)");
-            continue;
-        }
+        metrics.update_presence(|p| {
+            p.guilds_count = guilds.len();
+        });
 
         info!("PatchPulse: запуск плановой проверки LoL, Deadlock и CS2");
         let mut had_errors = false;
 
-        // 1. Статус серверов LoL (per-guild)
+        // 1. Статус серверов LoL (per-guild + обновление живого статуса)
         match riot.fetch_status().await {
             Ok(alerts) => {
+                let status_line = if alerts.is_empty() {
+                    "✅ LoL: серверы в норме".to_string()
+                } else {
+                    format!("⚠️ LoL: активных инцидентов ({})", alerts.len())
+                };
+                metrics.update_presence(|p| p.lol_status = Some(status_line));
+
                 for alert in alerts {
                     for (guild_id, settings) in &guilds {
                         let Some(ch) = settings.lol_channel else {
@@ -84,6 +100,20 @@ pub async fn run_background_poller(
                 metrics.riot_alert_sent.store(false, Ordering::Relaxed);
 
                 let now = Utc::now();
+                let next_clash = events.iter().find(|e| e.start_time > now);
+                metrics.update_presence(|p| {
+                    p.clash_status = next_clash.map(|ev| {
+                        let diff = ev.start_time - now;
+                        if diff.num_days() > 0 {
+                            format!("🏆 Clash через {}д {}ч", diff.num_days(), diff.num_hours() % 24)
+                        } else if diff.num_hours() > 0 {
+                            format!("🏆 Clash через {}ч {}м", diff.num_hours(), diff.num_minutes() % 60)
+                        } else {
+                            format!("⚔️ Clash через {} мин!", diff.num_minutes().max(1))
+                        }
+                    });
+                });
+
                 for event in events {
                     let until_start = event.start_time - now;
                     let should_remind =
@@ -148,9 +178,14 @@ pub async fn run_background_poller(
             }
         }
 
-        // 3. Новости LoL (per-guild + фильтр категорий)
+        // 3. Новости LoL
         match riot.fetch_latest_news(5).await {
             Ok(articles) => {
+                if let Some(first) = articles.first() {
+                    let hint = truncate_status("📘 LoL: ", &first.title);
+                    metrics.update_presence(|p| p.lol_latest = Some(hint));
+                }
+
                 for article in articles.into_iter().rev() {
                     for (guild_id, settings) in &guilds {
                         if settings.lol_channel.is_none() {
@@ -181,9 +216,14 @@ pub async fn run_background_poller(
             }
         }
 
-        // 4. Новости и патчноуты Deadlock (per-guild)
+        // 4. Новости и патчноуты Deadlock
         match deadlock.fetch_latest_news(5).await {
             Ok(articles) => {
+                if let Some(first) = articles.first() {
+                    let hint = truncate_status("🔮 Deadlock: ", &first.title);
+                    metrics.update_presence(|p| p.deadlock_latest = Some(hint));
+                }
+
                 for article in articles.into_iter().rev() {
                     for (guild_id, settings) in &guilds {
                         if settings.deadlock_channel.is_none() {
@@ -209,33 +249,36 @@ pub async fn run_background_poller(
             }
         }
 
-        // 5. Новости и патчноуты Counter-Strike 2 (per-guild)
-        if guilds.values().any(|g| g.cs2_channel.is_some()) {
-            match cs2.fetch_latest_news(5).await {
-                Ok(articles) => {
-                    for article in articles.into_iter().rev() {
-                        for (guild_id, settings) in &guilds {
-                            if settings.cs2_channel.is_none() {
-                                continue;
-                            }
-                            if store.is_news_seen(*guild_id, &article.url).await {
-                                continue;
-                            }
-                            if let Err(e) = publisher
-                                .publish_news(settings, &article, &interactions)
-                                .await
-                            {
-                                error!("Ошибка публикации новости CS2 для {guild_id}: {e}");
-                            } else {
-                                let _ = store.mark_news_seen(*guild_id, article.url.clone()).await;
-                            }
+        // 5. Новости и патчноуты Counter-Strike 2
+        match cs2.fetch_latest_news(5).await {
+            Ok(articles) => {
+                if let Some(first) = articles.first() {
+                    let hint = truncate_status("🔫 CS2: ", &first.title);
+                    metrics.update_presence(|p| p.cs2_latest = Some(hint));
+                }
+
+                for article in articles.into_iter().rev() {
+                    for (guild_id, settings) in &guilds {
+                        if settings.cs2_channel.is_none() {
+                            continue;
+                        }
+                        if store.is_news_seen(*guild_id, &article.url).await {
+                            continue;
+                        }
+                        if let Err(e) = publisher
+                            .publish_news(settings, &article, &interactions)
+                            .await
+                        {
+                            error!("Ошибка публикации новости CS2 для {guild_id}: {e}");
+                        } else {
+                            let _ = store.mark_news_seen(*guild_id, article.url.clone()).await;
                         }
                     }
                 }
-                Err(e) => {
-                    had_errors = true;
-                    warn!("Не удалось получить новости CS2: {e}");
-                }
+            }
+            Err(e) => {
+                had_errors = true;
+                warn!("Не удалось получить новости CS2: {e}");
             }
         }
 

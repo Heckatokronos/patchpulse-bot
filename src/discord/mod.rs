@@ -9,9 +9,12 @@ use crate::providers::deadlock::DeadlockClient;
 use crate::providers::riot::RiotClient;
 use crate::storage::StateStore;
 use interactions::InteractionStore;
-use serenity::all::{EventHandler, Interaction};
+use serenity::all::{ActivityData, EventHandler, Interaction, OnlineStatus, Ready};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tracing::error;
+use tokio::sync::watch;
+use tokio::time::{interval, Duration};
+use tracing::{error, info};
 
 pub struct AppState {
     pub riot: Arc<RiotClient>,
@@ -26,10 +29,50 @@ pub type Context<'a> = poise::Context<'a, AppState, BotError>;
 
 pub struct ComponentHandler {
     pub interactions: Arc<InteractionStore>,
+    pub metrics: Arc<BotMetrics>,
+    pub shutdown_rx: watch::Receiver<bool>,
+    pub presence_started: AtomicBool,
 }
 
 #[serenity::async_trait]
 impl EventHandler for ComponentHandler {
+    async fn ready(&self, ctx: serenity::all::Context, ready: Ready) {
+        info!("Discord подключён как {}", ready.user.name);
+
+        if self.presence_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let metrics = Arc::clone(&self.metrics);
+        let mut shutdown_rx = self.shutdown_rx.clone();
+
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(45));
+            let mut idx = 0usize;
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let pool = metrics.presence_pool();
+                        if !pool.is_empty() {
+                            let status_text = &pool[idx % pool.len()];
+                            ctx.set_presence(
+                                Some(ActivityData::custom(status_text)),
+                                OnlineStatus::Online,
+                            );
+                            idx = idx.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     async fn interaction_create(&self, ctx: serenity::all::Context, interaction: Interaction) {
         if let Interaction::Component(comp) = interaction {
             if let Err(e) =

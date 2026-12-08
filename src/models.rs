@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,47 @@ pub struct ChampionRotation {
     pub max_new_player_level: i32,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PresenceSnapshot {
+    pub lol_status: Option<String>,
+    pub clash_status: Option<String>,
+    pub lol_latest: Option<String>,
+    pub deadlock_latest: Option<String>,
+    pub cs2_latest: Option<String>,
+    pub guilds_count: usize,
+}
+
+impl PresenceSnapshot {
+    pub fn build_pool(&self) -> Vec<String> {
+        let mut pool = vec![
+            "🎮 LoL • Deadlock • CS2".to_string(),
+            "🔄 Ротация чемпионов • /rotation".to_string(),
+            "⚔️ Сбор на Clash • /clash_lfg".to_string(),
+        ];
+
+        if self.guilds_count > 0 {
+            pool.push(format!("📡 Серверов: {} • /setup", self.guilds_count));
+        }
+        if let Some(s) = &self.lol_status {
+            pool.push(s.clone());
+        }
+        if let Some(s) = &self.clash_status {
+            pool.push(s.clone());
+        }
+        if let Some(s) = &self.lol_latest {
+            pool.push(s.clone());
+        }
+        if let Some(s) = &self.deadlock_latest {
+            pool.push(s.clone());
+        }
+        if let Some(s) = &self.cs2_latest {
+            pool.push(s.clone());
+        }
+
+        pool
+    }
+}
+
 pub struct BotMetrics {
     pub started_at: Instant,
     pub poll_cycles: AtomicU64,
@@ -100,6 +141,7 @@ pub struct BotMetrics {
     pub riot_key_invalid: AtomicBool,
     pub riot_alert_sent: AtomicBool,
     pub last_poll_at: Mutex<Option<DateTime<Utc>>>,
+    pub presence: RwLock<PresenceSnapshot>,
 }
 
 impl BotMetrics {
@@ -111,6 +153,7 @@ impl BotMetrics {
             riot_key_invalid: AtomicBool::new(false),
             riot_alert_sent: AtomicBool::new(false),
             last_poll_at: Mutex::new(None),
+            presence: RwLock::new(PresenceSnapshot::default()),
         }
     }
 
@@ -123,6 +166,22 @@ impl BotMetrics {
 
     pub fn record_poll_error(&self) {
         self.poll_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn update_presence<F>(&self, f: F)
+    where
+        F: FnOnce(&mut PresenceSnapshot),
+    {
+        if let Ok(mut guard) = self.presence.write() {
+            f(&mut guard);
+        }
+    }
+
+    pub fn presence_pool(&self) -> Vec<String> {
+        self.presence
+            .read()
+            .map(|g| g.build_pool())
+            .unwrap_or_else(|_| vec!["🎮 LoL • Deadlock • CS2".to_string()])
     }
 }
 

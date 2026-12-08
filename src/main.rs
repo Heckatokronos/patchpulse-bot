@@ -14,6 +14,7 @@ use providers::cs2::Cs2Client;
 use providers::deadlock::DeadlockClient;
 use providers::riot::RiotClient;
 use serenity::all::{ClientBuilder, GatewayIntents};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::{info, Level};
@@ -36,6 +37,8 @@ async fn main() -> error::Result<()> {
     let interactions = Arc::new(InteractionStore::new());
     let metrics = Arc::new(BotMetrics::new());
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
     let framework = build_framework(AppState {
         riot: Arc::clone(&riot),
         deadlock: Arc::clone(&deadlock),
@@ -49,10 +52,12 @@ async fn main() -> error::Result<()> {
         .framework(framework)
         .event_handler(ComponentHandler {
             interactions: Arc::clone(&interactions),
+            metrics: Arc::clone(&metrics),
+            shutdown_rx: shutdown_rx.clone(),
+            presence_started: AtomicBool::new(false),
         })
         .await?;
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let http = Arc::clone(&client.http);
 
     let poller_handle = tokio::spawn(worker::run_background_poller(
