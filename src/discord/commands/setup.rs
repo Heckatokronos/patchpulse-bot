@@ -131,7 +131,7 @@ pub async fn setup(
         fmt_ch(settings.cs2_channel),
         fmt_role(settings.patch_role, "*без пинга*"),
         fmt_role(settings.clash_role, "*без пинга*"),
-        fmt_role(settings.tts_role, "*отключено*"),
+        fmt_role(settings.tts_role, "*все участники*"),
         if settings.auto_threads { "вкл" } else { "выкл" },
         filter_label,
     ))
@@ -139,3 +139,4 @@ pub async fn setup(
 
     Ok(())
 }
+

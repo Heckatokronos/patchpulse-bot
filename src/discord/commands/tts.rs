@@ -41,6 +41,7 @@ pub async fn say(
         &ctx.data().voice_tracker,
         ctx.author().id,
         &text,
+        false,
     )
     .await
     {
@@ -70,3 +71,4 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     ctx.say("Я сейчас не нахожусь в голосовом канале.").await?;
     Ok(())
 }
+

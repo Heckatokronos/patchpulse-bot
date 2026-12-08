@@ -19,6 +19,7 @@ use tracing::{info, warn};
 const TTS_RETRY_DELAY_MS: u64 = 250;
 const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 const MAX_RAM_CACHE_ITEMS: usize = 150;
+const SAME_SPEAKER_COOLDOWN_SECS: u64 = 20;
 
 #[derive(Default)]
 struct AudioRamCache {
@@ -47,6 +48,7 @@ impl AudioRamCache {
 
 pub struct VoiceTracker {
     last_activity: Mutex<HashMap<GuildId, Instant>>,
+    last_speaker: Mutex<HashMap<GuildId, (UserId, Instant)>>,
     audio_cache: RwLock<AudioRamCache>,
     http: Client,
 }
@@ -67,6 +69,7 @@ impl VoiceTracker {
 
         Self {
             last_activity: Mutex::new(HashMap::new()),
+            last_speaker: Mutex::new(HashMap::new()),
             audio_cache: RwLock::new(AudioRamCache::default()),
             http,
         }
@@ -79,8 +82,25 @@ impl VoiceTracker {
             .insert(guild_id, Instant::now());
     }
 
+    pub async fn should_announce_speaker(&self, guild_id: GuildId, user_id: UserId) -> bool {
+        let now = Instant::now();
+        let mut guard = self.last_speaker.lock().await;
+        let should = match guard.get(&guild_id) {
+            Some(&(prev_user, prev_at))
+                if prev_user == user_id
+                    && now.duration_since(prev_at) < Duration::from_secs(SAME_SPEAKER_COOLDOWN_SECS) =>
+            {
+                false
+            }
+            _ => true,
+        };
+        guard.insert(guild_id, (user_id, now));
+        should
+    }
+
     pub async fn remove(&self, guild_id: GuildId) {
         self.last_activity.lock().await.remove(&guild_id);
+        self.last_speaker.lock().await.remove(&guild_id);
     }
 
     pub async fn expired_guilds(&self, timeout: Duration) -> Vec<GuildId> {
@@ -226,16 +246,14 @@ async fn check_user_tts_permission(
     guild_id: GuildId,
     user_id: UserId,
 ) -> Result<()> {
-    let settings = store
-        .guild_settings(guild_id)
-        .await
-        .ok_or_else(|| BotError::Voice("На этом сервере ещё не выполнен `/setup`.".into()))?;
+    let Some(settings) = store.guild_settings(guild_id).await else {
+        return Ok(());
+    };
 
-    let required_role = settings.tts_role.ok_or_else(|| {
-        BotError::Voice(
-            "На этом сервере не настроена роль для TTS (укажите `tts_role` в `/setup`).".into(),
-        )
-    })?;
+    // Если tts_role не задана в /setup — озвучка доступна всем участникам сервера
+    let Some(required_role) = settings.tts_role else {
+        return Ok(());
+    };
 
     let has_role_in_cache = ctx
         .cache
@@ -257,6 +275,49 @@ async fn check_user_tts_permission(
     }
 
     Ok(())
+}
+
+fn sanitize_speaker_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '_' || *c == '-')
+        .collect();
+    let collapsed = cleaned
+        .replace(['_', '-'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed.chars().take(24).collect()
+}
+
+async fn resolve_speaker_name(ctx: &Context, guild_id: GuildId, user_id: UserId) -> String {
+    if let Some(guild) = ctx.cache.guild(guild_id) {
+        if let Some(member) = guild.members.get(&user_id) {
+            let candidate = member
+                .nick
+                .as_deref()
+                .or(member.user.global_name.as_deref())
+                .unwrap_or(&member.user.name);
+            let clean = sanitize_speaker_name(candidate);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+
+    if let Ok(member) = guild_id.member(&ctx.http, user_id).await {
+        let candidate = member
+            .nick
+            .as_deref()
+            .or(member.user.global_name.as_deref())
+            .unwrap_or(&member.user.name);
+        let clean = sanitize_speaker_name(candidate);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+
+    "Участник".to_string()
 }
 
 fn resolve_effective_voice(configured_voice: &str, text: &str) -> String {
@@ -422,6 +483,7 @@ pub async fn speak_text_for_user(
     tracker: &VoiceTracker,
     user_id: UserId,
     raw_text: &str,
+    announce_author: bool,
 ) -> Result<(GuildId, ChannelId)> {
     let text = raw_text.trim();
     if text.is_empty() {
@@ -440,8 +502,17 @@ pub async fn speak_text_for_user(
 
     check_user_tts_permission(ctx, store, guild_id, user_id).await?;
 
+    // Определяем язык голоса по самому сообщению (до добавления ника отправителя)
     let configured_voice = store.get_user_voice(user_id).await;
     let voice_id = resolve_effective_voice(&configured_voice, text);
+
+    let spoken_text = if announce_author && tracker.should_announce_speaker(guild_id, user_id).await
+    {
+        let speaker = resolve_speaker_name(ctx, guild_id, user_id).await;
+        format!("{speaker}: {text}")
+    } else {
+        text.to_string()
+    };
 
     let manager = songbird::get(ctx)
         .await
@@ -449,7 +520,7 @@ pub async fn speak_text_for_user(
 
     let (join_res, audio_res) = tokio::join!(
         manager.join(guild_id, channel_id),
-        synthesize_audio(cfg, tracker, &voice_id, text),
+        synthesize_audio(cfg, tracker, &voice_id, &spoken_text),
     );
 
     let call_lock = join_res

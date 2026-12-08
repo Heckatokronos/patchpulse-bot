@@ -115,6 +115,7 @@ impl EventHandler for ComponentHandler {
             &self.voice_tracker,
             msg.author.id,
             &msg.content,
+            true,
         )
         .await
         {
@@ -153,3 +154,4 @@ pub fn build_framework(state: AppState) -> poise::Framework<AppState, BotError> 
         })
         .build()
 }
+
