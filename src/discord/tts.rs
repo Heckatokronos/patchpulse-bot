@@ -1,30 +1,75 @@
 use crate::config::Config;
 use crate::error::{BotError, Result};
 use crate::storage::StateStore;
+use bytes::Bytes;
+use reqwest::Client;
+use serde::Serialize;
 use serenity::all::{ChannelId, Context, GuildId, UserId};
-use songbird::input::File as SongbirdFile;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::process::Command;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, RwLock};
 use tokio::time::interval;
-use tracing::info;
+use tracing::{info, warn};
 
-const TTS_RETRY_DELAY_MS: u64 = 400;
-const TTS_TEMP_FILE_TTL_SECS: u64 = 45;
+const TTS_RETRY_DELAY_MS: u64 = 250;
 const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
+const MAX_RAM_CACHE_ITEMS: usize = 150;
 
 #[derive(Default)]
+struct AudioRamCache {
+    order: VecDeque<u64>,
+    entries: HashMap<u64, Bytes>,
+}
+
+impl AudioRamCache {
+    fn get(&self, key: u64) -> Option<Bytes> {
+        self.entries.get(&key).cloned()
+    }
+
+    fn insert(&mut self, key: u64, data: Bytes) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        if self.order.len() >= MAX_RAM_CACHE_ITEMS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, data);
+    }
+}
+
 pub struct VoiceTracker {
     last_activity: Mutex<HashMap<GuildId, Instant>>,
+    audio_cache: RwLock<AudioRamCache>,
+    http: Client,
+}
+
+impl Default for VoiceTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VoiceTracker {
     pub fn new() -> Self {
-        Self::default()
+        let http = Client::builder()
+            .pool_max_idle_per_host(4)
+            .tcp_nodelay(true)
+            .build()
+            .expect("Не удалось создать HTTP клиент для TTS");
+
+        Self {
+            last_activity: Mutex::new(HashMap::new()),
+            audio_cache: RwLock::new(AudioRamCache::default()),
+            http,
+        }
     }
 
     pub async fn touch(&self, guild_id: GuildId) {
@@ -227,18 +272,68 @@ fn resolve_effective_voice(configured_voice: &str, text: &str) -> String {
     configured_voice.to_string()
 }
 
-async fn run_edge_tts(
+fn cache_key(voice: &str, rate: &str, text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    voice.hash(&mut hasher);
+    rate.hash(&mut hasher);
+    text.to_lowercase().hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Serialize)]
+struct TtsRequest<'a> {
+    text: &'a str,
+    voice: &'a str,
+    rate: &'a str,
+}
+
+async fn synth_via_daemon(
+    http: &Client,
+    url: &str,
+    timeout_secs: u64,
+    voice: &str,
+    rate: &str,
+    text: &str,
+) -> std::result::Result<Bytes, String> {
+    let resp = http
+        .post(url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .json(&TtsRequest { text, voice, rate })
+        .send()
+        .await
+        .map_err(|e| format!("daemon connect: {e}"))?;
+
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(body.trim().to_string());
+    }
+
+    let bytes = resp.bytes().await.map_err(|e| format!("daemon read: {e}"))?;
+    if bytes.is_empty() {
+        return Err("NoAudioReceived".to_string());
+    }
+    Ok(bytes)
+}
+
+async fn synth_via_cli(
     bin: &str,
     timeout_secs: u64,
     voice: &str,
+    rate: &str,
     text: &str,
-    out_path: &Path,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Bytes, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let out_path = std::env::temp_dir().join(format!("patchpulse_tts_fallback_{ts}.mp3"));
+
     let mut cmd = Command::new(bin);
     cmd.arg(format!("--voice={voice}"))
+        .arg(format!("--rate={rate}"))
         .arg(format!("--text={text}"))
         .arg("--write-media")
-        .arg(out_path)
+        .arg(&out_path)
         .kill_on_drop(true);
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
@@ -247,9 +342,77 @@ async fn run_edge_tts(
         .map_err(|e| format!("Не удалось запустить {bin}: {e}"))?;
 
     if !output.status.success() {
+        let _ = fs::remove_file(&out_path).await;
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
-    Ok(())
+
+    let data = fs::read(&out_path)
+        .await
+        .map_err(|e| format!("Ошибка чтения аудио: {e}"))?;
+    let _ = fs::remove_file(&out_path).await;
+    Ok(Bytes::from(data))
+}
+
+async fn synthesize_audio(
+    cfg: &Config,
+    tracker: &VoiceTracker,
+    voice_id: &str,
+    text: &str,
+) -> Result<Bytes> {
+    let key = cache_key(voice_id, &cfg.tts_rate, text);
+    if let Some(cached) = tracker.audio_cache.read().await.get(key) {
+        return Ok(cached);
+    }
+
+    let mut attempt_text = text.to_string();
+    for attempt in 0..2 {
+        match synth_via_daemon(
+            &tracker.http,
+            &cfg.tts_daemon_url,
+            cfg.tts_timeout_secs,
+            voice_id,
+            &cfg.tts_rate,
+            &attempt_text,
+        )
+        .await
+        {
+            Ok(audio) => {
+                tracker.audio_cache.write().await.insert(key, audio.clone());
+                return Ok(audio);
+            }
+            Err(err) if err.starts_with("daemon connect:") => {
+                warn!("Локальный edge-tts-daemon недоступен ({err}), используем CLI фолбэк");
+                let audio = synth_via_cli(
+                    &cfg.edge_tts_bin,
+                    cfg.tts_timeout_secs,
+                    voice_id,
+                    &cfg.tts_rate,
+                    &attempt_text,
+                )
+                .await
+                .map_err(|e| BotError::Voice(format!("Ошибка edge-tts: {e}")))?;
+
+                tracker.audio_cache.write().await.insert(key, audio.clone());
+                return Ok(audio);
+            }
+            Err(err)
+                if attempt == 0
+                    && (err.contains("NoAudioReceived") || err.to_lowercase().contains("timed out")) =>
+            {
+                tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
+                if !attempt_text.ends_with(['.', '!', '?']) {
+                    attempt_text.push('.');
+                }
+            }
+            Err(err) => {
+                return Err(BotError::Voice(format!("Ошибка edge-tts: {err}")));
+            }
+        }
+    }
+
+    Err(BotError::Voice(
+        "Не удалось синтезировать аудио после повторной попытки.".into(),
+    ))
 }
 
 pub async fn speak_text_for_user(
@@ -284,61 +447,22 @@ pub async fn speak_text_for_user(
         .await
         .ok_or_else(|| BotError::Voice("Голосовой менеджер Songbird не инициализирован.".into()))?;
 
-    let call_lock = manager
-        .join(guild_id, channel_id)
-        .await
+    let (join_res, audio_res) = tokio::join!(
+        manager.join(guild_id, channel_id),
+        synthesize_audio(cfg, tracker, &voice_id, text),
+    );
+
+    let call_lock = join_res
         .map_err(|e| BotError::Voice(format!("Не удалось зайти в голосовой канал: {e}")))?;
-
-    tracker.touch(guild_id).await;
-
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let out_path: PathBuf = std::env::temp_dir().join(format!("patchpulse_tts_{ts}.mp3"));
-
-    if let Err(first_err) =
-        run_edge_tts(&cfg.edge_tts_bin, cfg.tts_timeout_secs, &voice_id, text, &out_path).await
-    {
-        if first_err.contains("NoAudioReceived") || first_err.contains("Таймаут") {
-            tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-            let retry_text = if text.ends_with(['.', '!', '?']) {
-                text.to_string()
-            } else {
-                format!("{text}.")
-            };
-            if let Err(second_err) = run_edge_tts(
-                &cfg.edge_tts_bin,
-                cfg.tts_timeout_secs,
-                &voice_id,
-                &retry_text,
-                &out_path,
-            )
-            .await
-            {
-                let _ = fs::remove_file(&out_path).await;
-                return Err(BotError::Voice(format!("Ошибка edge-tts: {second_err}")));
-            }
-        } else {
-            let _ = fs::remove_file(&out_path).await;
-            return Err(BotError::Voice(format!("Ошибка edge-tts: {first_err}")));
-        }
-    }
+    let audio_bytes = audio_res?;
 
     {
         let mut call = call_lock.lock().await;
         let _ = symphonia::default::get_probe();
-        let source = SongbirdFile::new(out_path.clone());
-        call.enqueue_input(source.into()).await;
+        call.enqueue_input(audio_bytes.into()).await;
     }
 
     tracker.touch(guild_id).await;
 
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(TTS_TEMP_FILE_TTL_SECS)).await;
-        let _ = fs::remove_file(&out_path).await;
-    });
-
     Ok((guild_id, channel_id))
 }
-
