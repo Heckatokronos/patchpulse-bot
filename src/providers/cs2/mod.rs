@@ -26,6 +26,16 @@ struct SteamNewsItem {
     feedname: String,
 }
 
+#[derive(Deserialize)]
+struct UpToDateResponse {
+    response: UpToDateInner,
+}
+
+#[derive(Deserialize)]
+struct UpToDateInner {
+    required_version: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct Cs2Client {
     http: Client,
@@ -42,22 +52,16 @@ impl Cs2Client {
         Self { http }
     }
 
-    pub async fn fetch_latest_news(&self, limit: usize) -> Result<Vec<NewsArticle>> {
-        let url = format!(
-            "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={CS2_APP_ID}&count={limit}&maxlength=0"
-        );
-
+    async fn get_text_with_retry(&self, url: &str) -> Result<String> {
         let mut last_err = None;
-        let mut raw_body = None;
 
         for attempt in 0..3u64 {
-            match self.http.get(&url).send().await {
+            match self.http.get(url).send().await {
                 Ok(resp) => {
                     let status = resp.status();
                     let body = resp.text().await?;
                     if status.is_success() {
-                        raw_body = Some(body);
-                        break;
+                        return Ok(body);
                     }
                     if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
                         && attempt < 2
@@ -76,12 +80,28 @@ impl Cs2Client {
             }
         }
 
-        let raw = match raw_body {
-            Some(b) => b,
-            None => return Err(BotError::Http(last_err.unwrap())),
-        };
+        Err(BotError::Http(last_err.unwrap()))
+    }
 
+    pub async fn fetch_live_version(&self) -> Result<u64> {
+        let url = format!(
+            "https://api.steampowered.com/ISteamApps/UpToDateCheck/v1/?appid={CS2_APP_ID}&version=0"
+        );
+        let raw = self.get_text_with_retry(&url).await?;
+        let parsed: UpToDateResponse = serde_json::from_str(&raw)?;
+        parsed
+            .response
+            .required_version
+            .ok_or_else(|| BotError::Parse("Поле required_version не найдено для CS2".into()))
+    }
+
+    pub async fn fetch_latest_news(&self, limit: usize) -> Result<Vec<NewsArticle>> {
+        let url = format!(
+            "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={CS2_APP_ID}&count={limit}&maxlength=0"
+        );
+        let raw = self.get_text_with_retry(&url).await?;
         let resp: SteamNewsResponse = serde_json::from_str(&raw)?;
+
         let out = resp
             .appnews
             .newsitems

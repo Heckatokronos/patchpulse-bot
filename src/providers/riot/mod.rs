@@ -40,6 +40,23 @@ impl RiotClient {
         }
     }
 
+    pub async fn fetch_live_patch_version(&self) -> Result<String> {
+        let raw = self
+            .get_text_with_retry("https://ddragon.leagueoflegends.com/api/versions.json", false)
+            .await?;
+        let versions: Vec<String> = serde_json::from_str(&raw)?;
+        let latest = versions
+            .first()
+            .ok_or_else(|| BotError::Parse("Пустой список версий Data Dragon".into()))?;
+
+        let parts: Vec<&str> = latest.split('.').collect();
+        if parts.len() >= 2 {
+            Ok(format!("{}.{}", parts[0], parts[1]))
+        } else {
+            Ok(latest.clone())
+        }
+    }
+
     pub(crate) async fn get_text_with_retry(&self, url: &str, with_api_key: bool) -> Result<String> {
         let mut last_err = None;
 

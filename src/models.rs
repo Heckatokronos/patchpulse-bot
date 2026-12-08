@@ -95,6 +95,9 @@ pub struct ChampionRotation {
 
 #[derive(Debug, Clone, Default)]
 pub struct PresenceSnapshot {
+    pub lol_patch: Option<String>,
+    pub cs2_patch: Option<String>,
+    pub deadlock_patch: Option<String>,
     pub lol_status: Option<String>,
     pub clash_status: Option<String>,
     pub lol_latest: Option<String>,
@@ -111,6 +114,15 @@ impl PresenceSnapshot {
             "⚔️ Сбор на Clash • /clash_lfg".to_string(),
         ];
 
+        if let Some(p) = &self.lol_patch {
+            pool.push(p.clone());
+        }
+        if let Some(p) = &self.cs2_patch {
+            pool.push(p.clone());
+        }
+        if let Some(p) = &self.deadlock_patch {
+            pool.push(p.clone());
+        }
         if self.guilds_count > 0 {
             pool.push(format!("📡 Серверов: {} • /setup", self.guilds_count));
         }

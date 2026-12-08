@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::discord::interactions::InteractionStore;
 use crate::discord::publisher::DiscordPublisher;
 use crate::error::BotError;
-use crate::models::BotMetrics;
+use crate::models::{BotMetrics, NewsCategory};
 use crate::providers::cs2::Cs2Client;
 use crate::providers::deadlock::DeadlockClient;
 use crate::providers::riot::RiotClient;
@@ -59,7 +59,14 @@ pub async fn run_background_poller(
         info!("PatchPulse: запуск плановой проверки LoL, Deadlock и CS2");
         let mut had_errors = false;
 
-        // 1. Статус серверов LoL (per-guild + обновление живого статуса)
+        // 0. Актуальная версия патча LoL (Data Dragon)
+        if let Ok(ver) = riot.fetch_live_patch_version().await {
+            metrics.update_presence(|p| {
+                p.lol_patch = Some(format!("📌 LoL: Патч {ver}"));
+            });
+        }
+
+        // 1. Статус серверов LoL
         match riot.fetch_status().await {
             Ok(alerts) => {
                 let status_line = if alerts.is_empty() {
@@ -216,12 +223,19 @@ pub async fn run_background_poller(
             }
         }
 
-        // 4. Новости и патчноуты Deadlock
+        // 4. Новости и актуальный патч Deadlock
         match deadlock.fetch_latest_news(5).await {
             Ok(articles) => {
                 if let Some(first) = articles.first() {
                     let hint = truncate_status("🔮 Deadlock: ", &first.title);
                     metrics.update_presence(|p| p.deadlock_latest = Some(hint));
+                }
+                if let Some(patch) = articles
+                    .iter()
+                    .find(|a| a.category == NewsCategory::PatchNotes)
+                {
+                    let hint = truncate_status("📌 Deadlock: ", &patch.title);
+                    metrics.update_presence(|p| p.deadlock_patch = Some(hint));
                 }
 
                 for article in articles.into_iter().rev() {
@@ -249,12 +263,32 @@ pub async fn run_background_poller(
             }
         }
 
-        // 5. Новости и патчноуты Counter-Strike 2
+        // 5. Новости и актуальная версия Counter-Strike 2
+        if let Ok(ver) = cs2.fetch_live_version().await {
+            metrics.update_presence(|p| {
+                p.cs2_patch = Some(format!("📌 CS2: билд {ver}"));
+            });
+        }
+
         match cs2.fetch_latest_news(5).await {
             Ok(articles) => {
                 if let Some(first) = articles.first() {
                     let hint = truncate_status("🔫 CS2: ", &first.title);
                     metrics.update_presence(|p| p.cs2_latest = Some(hint));
+                }
+                if metrics
+                    .presence
+                    .read()
+                    .map(|p| p.cs2_patch.is_none())
+                    .unwrap_or(false)
+                {
+                    if let Some(patch) = articles
+                        .iter()
+                        .find(|a| a.category == NewsCategory::PatchNotes)
+                    {
+                        let hint = truncate_status("📌 CS2: ", &patch.title);
+                        metrics.update_presence(|p| p.cs2_patch = Some(hint));
+                    }
                 }
 
                 for article in articles.into_iter().rev() {
