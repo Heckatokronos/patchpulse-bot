@@ -7,75 +7,96 @@ mod storage;
 mod worker;
 
 use config::Config;
-use discord::{commands, BotData};
+use discord::interactions::InteractionStore;
+use discord::{build_framework, AppState, ComponentHandler};
+use models::BotMetrics;
+use providers::cs2::Cs2Client;
 use providers::deadlock::DeadlockClient;
 use providers::riot::RiotClient;
-use serenity::gateway::ActivityData;
-use serenity::prelude::*;
+use serenity::all::{ClientBuilder, GatewayIntents};
 use std::sync::Arc;
-use storage::StateStore;
+use tokio::sync::watch;
+use tracing::{info, Level};
 
 #[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt::init();
+async fn main() -> error::Result<()> {
+    tracing_subscriber::fmt()
+        .with_max_level(Level::INFO)
+        .init();
 
     let cfg = Arc::new(Config::from_env());
-    let store = Arc::new(StateStore::load("state.json").await);
+    let store = Arc::new(storage::StateStore::load("state.json").await);
     let riot = Arc::new(RiotClient::new(
         cfg.riot_api_key.clone(),
         cfg.riot_platform.clone(),
         cfg.news_locale.clone(),
     ));
     let deadlock = Arc::new(DeadlockClient::new());
+    let cs2 = Arc::new(Cs2Client::new());
+    let interactions = Arc::new(InteractionStore::new());
+    let metrics = Arc::new(BotMetrics::new());
 
-    let worker_cfg = cfg.clone();
-    let worker_riot = riot.clone();
-    let worker_deadlock = deadlock.clone();
-    let worker_store = store.clone();
-    let framework_riot = riot.clone();
-    let framework_deadlock = deadlock.clone();
-    let framework_store = store.clone();
+    let framework = build_framework(AppState {
+        riot: Arc::clone(&riot),
+        deadlock: Arc::clone(&deadlock),
+        cs2: Arc::clone(&cs2),
+        store: Arc::clone(&store),
+        interactions: Arc::clone(&interactions),
+        metrics: Arc::clone(&metrics),
+    });
 
-    let framework = poise::Framework::builder()
-        .options(poise::FrameworkOptions {
-            commands: vec![
-                commands::setup(),
-                commands::news(),
-                commands::clash(),
-                commands::status(),
-            ],
-            ..Default::default()
-        })
-        .setup(move |ctx, _ready, framework| {
-            Box::pin(async move {
-                ctx.set_activity(Some(ActivityData::watching("патчи LoL и Deadlock")));
-
-                poise::builtins::register_globally(ctx, &framework.options().commands).await?;
-
-                let http = ctx.http.clone();
-                tokio::spawn(worker::run_background_poller(
-                    http,
-                    worker_cfg,
-                    worker_riot,
-                    worker_deadlock,
-                    worker_store,
-                ));
-
-                Ok(BotData {
-                    riot: framework_riot,
-                    deadlock: framework_deadlock,
-                    store: framework_store,
-                })
-            })
-        })
-        .build();
-
-    let mut client = Client::builder(&cfg.discord_token, GatewayIntents::GUILDS)
+    let mut client = ClientBuilder::new(&cfg.discord_token, GatewayIntents::non_privileged())
         .framework(framework)
-        .await
-        .expect("Ошибка инициализации Discord клиента");
+        .event_handler(ComponentHandler {
+            interactions: Arc::clone(&interactions),
+        })
+        .await?;
 
-    if let Err(why) = client.start().await {
-        tracing::error!("Критическая ошибка клиента: {why:?}");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let http = Arc::clone(&client.http);
+
+    let poller_handle = tokio::spawn(worker::run_background_poller(
+        http,
+        cfg,
+        riot,
+        deadlock,
+        cs2,
+        store,
+        interactions,
+        metrics,
+        shutdown_rx,
+    ));
+
+    let shard_manager = Arc::clone(&client.shard_manager);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!("Получен сигнал завершения (SIGINT/SIGTERM), выполняем graceful shutdown...");
+        let _ = shutdown_tx.send(true);
+        shard_manager.shutdown_all().await;
+    });
+
+    info!("Запуск PatchPulse v0.4.0...");
+    client.start().await?;
+    let _ = poller_handle.await;
+    info!("PatchPulse корректно остановлен.");
+
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm =
+            signal(SignalKind::terminate()).expect("Не удалось подписаться на SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }

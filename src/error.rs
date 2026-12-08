@@ -1,23 +1,23 @@
 use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Error, Debug)]
 pub enum BotError {
-    #[error("Ошибка HTTP-запроса: {0}")]
+    #[error("Ошибка HTTP запроса: {0}")]
     Http(#[from] reqwest::Error),
+
+    #[error("Ошибка сериализации JSON: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("Ошибка файлового ввода-вывода: {0}")]
+    Io(#[from] std::io::Error),
 
     #[error("Ошибка Discord API: {0}")]
     Discord(#[from] serenity::Error),
 
-    #[error("Ошибка ввода-вывода: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("Недействительный или истёкший Riot API Key (HTTP {status})")]
+    RiotUnauthorized { status: u16 },
 
-    #[error("Ошибка парсинга JSON: {0}")]
-    Json(#[from] serde_json::Error),
-
-    #[error("Riot API вернул HTTP {status}: {context}")]
-    RiotApi { status: u16, context: String },
-
-    #[error("Ошибка парсинга страницы: {0}")]
+    #[error("Ошибка парсинга ответа: {0}")]
     Parse(String),
 }
 

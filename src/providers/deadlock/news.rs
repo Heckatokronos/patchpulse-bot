@@ -65,6 +65,7 @@ impl DeadlockClient {
                 url,
                 title,
                 description: clean_snippet(&raw_desc, 1400),
+                full_description: clean_snippet(&raw_desc, 3900),
                 image_url: None,
             });
         }
@@ -90,6 +91,7 @@ impl DeadlockClient {
                 url: i.url,
                 title: i.title,
                 description: clean_snippet(&i.contents, 1400),
+                full_description: clean_snippet(&i.contents, 3900),
                 image_url: None,
             })
             .collect();

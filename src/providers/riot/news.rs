@@ -14,29 +14,36 @@ impl RiotClient {
         articles.truncate(limit);
 
         for article in &mut articles {
-            if let Some(cached) = self.article_cache.read().await.get(&article.url).cloned() {
-                if !cached.is_empty() {
-                    article.description = cached;
+            if let Some((short_cached, full_cached)) =
+                self.article_cache.read().await.get(&article.url).cloned()
+            {
+                if !short_cached.is_empty() {
+                    article.description = short_cached;
+                    article.full_description = full_cached;
                 }
                 continue;
             }
 
-            if let Ok(full_desc) = self.fetch_article_summary(&article.url).await {
-                if !full_desc.is_empty() {
-                    article.description = full_desc.clone();
+            if let Ok((short_desc, full_desc)) = self.fetch_article_summary(&article.url).await {
+                if !short_desc.is_empty() {
+                    article.description = short_desc.clone();
+                    article.full_description = full_desc.clone();
                 }
                 let mut cache = self.article_cache.write().await;
                 if cache.len() >= 100 {
                     cache.clear();
                 }
-                cache.insert(article.url.clone(), article.description.clone());
+                cache.insert(
+                    article.url.clone(),
+                    (article.description.clone(), article.full_description.clone()),
+                );
             }
         }
 
         Ok(articles)
     }
 
-    async fn fetch_article_summary(&self, article_url: &str) -> Result<String> {
+    async fn fetch_article_summary(&self, article_url: &str) -> Result<(String, String)> {
         let html = self.get_text_with_retry(article_url, false).await?;
         let mut paragraphs = Vec::new();
 
@@ -45,16 +52,18 @@ impl RiotClient {
         }
 
         let combined = paragraphs.join("\n\n");
-        let cleaned = clean_html_text(&combined, 900);
-        if !cleaned.is_empty() {
-            return Ok(cleaned);
+        let short_clean = clean_html_text(&combined, 900);
+        if !short_clean.is_empty() {
+            let full_clean = clean_html_text(&combined, 3900);
+            return Ok((short_clean, full_clean));
         }
 
         if let Some(meta) = extract_meta_description(&html) {
-            return Ok(clean_html_text(&meta, 900));
+            let clean_meta = clean_html_text(&meta, 900);
+            return Ok((clean_meta.clone(), clean_meta));
         }
 
-        Ok(String::new())
+        Ok((String::new(), String::new()))
     }
 }
 
@@ -92,12 +101,14 @@ fn extract_articles(val: &Value, out: &mut Vec<NewsArticle>) {
                         .unwrap_or("");
 
                     if !out.iter().any(|a| a.url == full_url) {
+                        let cleaned = clean_html_text(desc, 900);
                         out.push(NewsArticle {
                             game: Game::LeagueOfLegends,
                             category: NewsCategory::from_title_and_url(title, &full_url),
                             url: full_url,
                             title: title.to_string(),
-                            description: clean_html_text(desc, 900),
+                            description: cleaned.clone(),
+                            full_description: cleaned,
                             image_url: val
                                 .pointer("/media/url")
                                 .and_then(|v| v.as_str())
@@ -130,7 +141,7 @@ fn is_ui_boilerplate(text: &str) -> bool {
 }
 
 fn collect_body_html(val: &Value, out: &mut Vec<String>) {
-    if out.iter().map(|s| s.len()).sum::<usize>() > 2500 {
+    if out.iter().map(|s| s.len()).sum::<usize>() > 8000 {
         return;
     }
     match val {

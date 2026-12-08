@@ -1,17 +1,22 @@
+use super::interactions::{build_lfg_components, build_lfg_embed};
 use super::publisher::DiscordPublisher;
 use super::Context;
 use crate::error::BotError;
 use crate::storage::LolNewsFilter;
-use serenity::all::{Channel, ChannelId, Role, RoleId};
+use serenity::all::{Channel, ChannelId, CreateEmbed, CreateEmbedFooter, Role, RoleId};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum NewsTarget {
-    #[name = "Все игры (LoL + Deadlock)"]
+    #[name = "Все игры (LoL + Deadlock + CS2)"]
     All,
     #[name = "League of Legends"]
     Lol,
     #[name = "Deadlock"]
     Deadlock,
+    #[name = "Counter-Strike 2"]
+    Cs2,
 }
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
@@ -22,12 +27,13 @@ pub enum LolFilterChoice {
     PatchAndDevOnly,
 }
 
-/// Настроить каналы, роли для пинга и фильтры новостей
+/// Настроить каналы, роли для пинга, ветки и фильтры новостей
 #[poise::command(
     slash_command,
     guild_only,
     required_permissions = "ADMINISTRATOR"
 )]
+#[allow(clippy::too_many_arguments)]
 pub async fn setup(
     ctx: Context<'_>,
     #[description = "Текстовый канал для новостей, Clash и статуса LoL"]
@@ -42,11 +48,17 @@ pub async fn setup(
     #[channel_types("Text")]
     deadlock_channel: Option<Channel>,
 
+    #[description = "Текстовый канал для патчноутов Counter-Strike 2"]
+    #[channel_types("Text")]
+    cs2_channel: Option<Channel>,
+
     #[description = "Роль для пинга при выходе патчноутов"] patch_role: Option<Role>,
 
     #[description = "Роль для пинга на анонсы и напоминания Clash"] clash_role: Option<Role>,
 
     #[description = "Какие новости LoL публиковать"] lol_filter: Option<LolFilterChoice>,
+
+    #[description = "Создавать ветки обсуждения под патчноутами"] auto_threads: Option<bool>,
 
     #[description = "Сбросить невыбранные каналы и роли (по умолчанию: нет)"]
     clear_unset: Option<bool>,
@@ -62,6 +74,7 @@ pub async fn setup(
                 s.lol_channel = lol_channel.as_ref().map(|c| c.id());
                 s.clash_voice_channel = clash_voice.as_ref().map(|c| c.id());
                 s.deadlock_channel = deadlock_channel.as_ref().map(|c| c.id());
+                s.cs2_channel = cs2_channel.as_ref().map(|c| c.id());
                 s.patch_role = patch_role.as_ref().map(|r| r.id);
                 s.clash_role = clash_role.as_ref().map(|r| r.id);
             } else {
@@ -73,6 +86,9 @@ pub async fn setup(
                 }
                 if let Some(ch) = &deadlock_channel {
                     s.deadlock_channel = Some(ch.id());
+                }
+                if let Some(ch) = &cs2_channel {
+                    s.cs2_channel = Some(ch.id());
                 }
                 if let Some(role) = &patch_role {
                     s.patch_role = Some(role.id);
@@ -87,6 +103,10 @@ pub async fn setup(
                     LolFilterChoice::All => LolNewsFilter::All,
                     LolFilterChoice::PatchAndDevOnly => LolNewsFilter::PatchAndDevOnly,
                 };
+            }
+
+            if let Some(threads) = auto_threads {
+                s.auto_threads = threads;
             }
         })
         .await?;
@@ -109,14 +129,18 @@ pub async fn setup(
          • Новости, Clash и статус LoL: {}\n\
          • Голосовой канал Clash: {}\n\
          • Новости Deadlock: {}\n\
+         • Новости CS2: {}\n\
          • Пинг на патчноуты: {}\n\
          • Пинг на Clash: {}\n\
+         • Авто-ветки под патчами: **{}**\n\
          • Фильтр новостей LoL: **{}**",
         fmt_ch(settings.lol_channel),
         fmt_ch(settings.clash_voice_channel),
         fmt_ch(settings.deadlock_channel),
+        fmt_ch(settings.cs2_channel),
         fmt_role(settings.patch_role),
         fmt_role(settings.clash_role),
+        if settings.auto_threads { "вкл" } else { "выкл" },
         filter_label,
     ))
     .await?;
@@ -124,7 +148,7 @@ pub async fn setup(
     Ok(())
 }
 
-/// Принудительно проверить или перевыгрузить последние новости (с опцией сброса кэша)
+/// Принудительно проверить или перевыгрузить последние новости
 #[poise::command(
     slash_command,
     guild_only,
@@ -151,8 +175,10 @@ pub async fn news(
 
     let target = game.unwrap_or(NewsTarget::All);
     let publisher = DiscordPublisher::new(ctx.serenity_context().http.as_ref());
+    let interactions = &ctx.data().interactions;
     let mut lol_sent = 0usize;
     let mut deadlock_sent = 0usize;
+    let mut cs2_sent = 0usize;
 
     if matches!(target, NewsTarget::All | NewsTarget::Lol) && settings.lol_channel.is_some() {
         let articles = ctx.data().riot.fetch_latest_news(5).await?;
@@ -165,7 +191,9 @@ pub async fn news(
             if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
                 continue;
             }
-            publisher.publish_news(&settings, &article).await?;
+            publisher
+                .publish_news(&settings, &article, interactions)
+                .await?;
             ctx.data().store.mark_news_seen(guild_id, article.url).await?;
             lol_sent += 1;
         }
@@ -179,9 +207,25 @@ pub async fn news(
             if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
                 continue;
             }
-            publisher.publish_news(&settings, &article).await?;
+            publisher
+                .publish_news(&settings, &article, interactions)
+                .await?;
             ctx.data().store.mark_news_seen(guild_id, article.url).await?;
             deadlock_sent += 1;
+        }
+    }
+
+    if matches!(target, NewsTarget::All | NewsTarget::Cs2) && settings.cs2_channel.is_some() {
+        let articles = ctx.data().cs2.fetch_latest_news(5).await?;
+        for article in articles.into_iter().rev() {
+            if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
+                continue;
+            }
+            publisher
+                .publish_news(&settings, &article, interactions)
+                .await?;
+            ctx.data().store.mark_news_seen(guild_id, article.url).await?;
+            cs2_sent += 1;
         }
     }
 
@@ -191,10 +235,60 @@ pub async fn news(
         ""
     };
     ctx.say(format!(
-        "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** новостей LoL и **{deadlock_sent}** новостей Deadlock."
+        "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** LoL, **{deadlock_sent}** Deadlock и **{cs2_sent}** CS2."
     ))
     .await?;
 
+    Ok(())
+}
+
+/// Создать интерактивную карточку сбора команды на Clash по ролям
+#[poise::command(slash_command, guild_only)]
+pub async fn clash_lfg(
+    ctx: Context<'_>,
+    #[description = "Название турнира или день (необязательно)"] title: Option<String>,
+) -> Result<(), BotError> {
+    let cup_name = match title {
+        Some(t) if !t.trim().is_empty() => t,
+        _ => match ctx.data().riot.fetch_upcoming_clash().await {
+            Ok(events) if !events.is_empty() => events[0].cup_title.clone(),
+            _ => "Ближайший турнир Clash".to_string(),
+        },
+    };
+
+    let embed = build_lfg_embed(&cup_name, &HashMap::new());
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(build_lfg_components()),
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Показать текущую бесплатную ротацию чемпионов LoL
+#[poise::command(slash_command)]
+pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
+    ctx.defer().await?;
+    let rot = ctx.data().riot.fetch_champion_rotation().await?;
+
+    let embed = CreateEmbed::new()
+        .title("🔄 Бесплатная ротация чемпионов League of Legends")
+        .field(
+            format!("Основной пул ({}):", rot.free_champions.len()),
+            rot.free_champions.join(", "),
+            false,
+        )
+        .field(
+            format!("Для новичков (до {} уровня):", rot.max_new_player_level),
+            rot.new_player_champions.join(", "),
+            false,
+        )
+        .color(0xC89B3C)
+        .footer(CreateEmbedFooter::new("League of Legends • Data Dragon"));
+
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
 }
 
@@ -243,5 +337,66 @@ pub async fn status(ctx: Context<'_>) -> Result<(), BotError> {
         .collect();
 
     ctx.say(lines.join("\n")).await?;
+    Ok(())
+}
+
+/// Диагностика состояния бота, аптайма и API (только для администраторов)
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_permissions = "ADMINISTRATOR"
+)]
+pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+
+    let metrics = &ctx.data().metrics;
+    let uptime_secs = metrics.started_at.elapsed().as_secs();
+    let hours = uptime_secs / 3600;
+    let mins = (uptime_secs % 3600) / 60;
+    let secs = uptime_secs % 60;
+
+    let cycles = metrics.poll_cycles.load(Ordering::Relaxed);
+    let errors = metrics.poll_errors.load(Ordering::Relaxed);
+    let key_invalid = metrics.riot_key_invalid.load(Ordering::Relaxed);
+
+    let last_poll = metrics
+        .last_poll_at
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|dt| format!("<t:{}:R>", dt.timestamp()))
+        .unwrap_or_else(|| "*ещё не выполнялся*".to_string());
+
+    let guilds_count = ctx.data().store.all_guild_settings().await.len();
+    let state_bytes = ctx.data().store.file_size_bytes().await;
+    let cached_articles = ctx.data().riot.article_cache.read().await.len();
+
+    let key_status = if key_invalid {
+        "❌ Недействителен / протух (401/403)"
+    } else {
+        "✅ Активен"
+    };
+
+    let embed = CreateEmbed::new()
+        .title("🩺 Диагностика PatchPulse v0.4.0")
+        .description(format!(
+            "• **Аптайм:** {hours}ч {mins}м {secs}с\n\
+             • **Последний цикл опроса:** {last_poll}\n\
+             • **Циклов / ошибок API:** {cycles} / {errors}\n\
+             • **Статус Riot API Key:** {key_status}\n\
+             • **Подключено серверов:** {guilds_count}\n\
+             • **Статей в RAM-кэше:** {cached_articles}\n\
+             • **Размер `state.json`:** {:.1} КБ",
+            state_bytes as f64 / 1024.0
+        ))
+        .color(if key_invalid { 0xED4245 } else { 0x57F287 });
+
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .ephemeral(true),
+    )
+    .await?;
+
     Ok(())
 }

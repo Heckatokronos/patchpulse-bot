@@ -1,3 +1,4 @@
+use patchpulse_bot::discord::interactions::ClashRole;
 use patchpulse_bot::models::NewsCategory;
 use patchpulse_bot::providers::deadlock::news::clean_snippet;
 use patchpulse_bot::providers::riot::news::clean_html_text;
@@ -47,6 +48,13 @@ fn news_category_detects_patches_and_dev_blogs() {
     );
     assert_eq!(
         NewsCategory::from_title_and_url(
+            "Release Notes for 12/8/2026",
+            "https://store.steampowered.com/news/app/730/view/12345"
+        ),
+        NewsCategory::PatchNotes
+    );
+    assert_eq!(
+        NewsCategory::from_title_and_url(
             "Новости разработки: Новая заря",
             "https://www.leagueoflegends.com/ru-ru/news/dev/dev-update/"
         ),
@@ -71,4 +79,11 @@ fn bounded_history_evicts_oldest_items() {
     assert!(!hist.contains(&"url-49".to_string()));
     assert!(hist.contains(&"url-50".to_string()));
     assert!(hist.contains(&"url-199".to_string()));
+}
+
+#[test]
+fn clash_role_roundtrip() {
+    for role in ClashRole::ALL {
+        assert_eq!(ClashRole::from_code(role.code()), Some(role));
+    }
 }

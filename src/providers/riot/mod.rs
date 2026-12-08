@@ -1,5 +1,6 @@
 pub mod clash;
 pub mod news;
+pub mod rotation;
 pub mod status;
 
 use crate::error::{BotError, Result};
@@ -17,13 +18,14 @@ pub struct RiotClient {
     pub(crate) api_key: String,
     pub(crate) platform: String,
     pub(crate) news_locale: String,
-    pub(crate) article_cache: Arc<RwLock<HashMap<String, String>>>,
+    pub(crate) article_cache: Arc<RwLock<HashMap<String, (String, String)>>>,
+    pub(crate) champion_names: Arc<RwLock<HashMap<i32, String>>>,
 }
 
 impl RiotClient {
     pub fn new(api_key: String, platform: String, news_locale: String) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent("PatchPulseBot/0.3")
+            .user_agent("PatchPulseBot/0.4")
             .timeout(Duration::from_secs(15))
             .build()
             .expect("Failed to build reqwest client");
@@ -34,6 +36,7 @@ impl RiotClient {
             platform: platform.trim().to_lowercase(),
             news_locale: news_locale.trim().to_string(),
             article_cache: Arc::new(RwLock::new(HashMap::new())),
+            champion_names: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -52,6 +55,13 @@ impl RiotClient {
                     let body = resp.text().await?;
                     if status.is_success() {
                         return Ok(body);
+                    }
+                    if with_api_key
+                        && (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
+                    {
+                        return Err(BotError::RiotUnauthorized {
+                            status: status.as_u16(),
+                        });
                     }
                     if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
                         && attempt < 2

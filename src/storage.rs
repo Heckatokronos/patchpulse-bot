@@ -54,11 +54,15 @@ pub struct GuildSettings {
     pub clash_voice_channel: Option<ChannelId>,
     pub deadlock_channel: Option<ChannelId>,
     #[serde(default)]
+    pub cs2_channel: Option<ChannelId>,
+    #[serde(default)]
     pub patch_role: Option<RoleId>,
     #[serde(default)]
     pub clash_role: Option<RoleId>,
     #[serde(default)]
     pub lol_news_filter: LolNewsFilter,
+    #[serde(default)]
+    pub auto_threads: bool,
     #[serde(default)]
     pub seen_news: BoundedHistory<String>,
     #[serde(default)]
@@ -226,6 +230,13 @@ impl StateStore {
             entry.seen_news.clear();
         }
         self.persist(&guard).await
+    }
+
+    pub async fn file_size_bytes(&self) -> u64 {
+        fs::metadata(&self.path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     async fn persist(&self, data: &StateData) -> Result<()> {

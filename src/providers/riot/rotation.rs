@@ -1,0 +1,108 @@
+use super::RiotClient;
+use crate::error::Result;
+use crate::models::ChampionRotation;
+use serde::Deserialize;
+use std::collections::HashMap;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RotationResponse {
+    free_champion_ids: Vec<i32>,
+    free_champion_ids_for_new_players: Vec<i32>,
+    max_new_player_level: i32,
+}
+
+#[derive(Deserialize)]
+struct DdragonChampions {
+    data: HashMap<String, DdragonChampionInfo>,
+}
+
+#[derive(Deserialize)]
+struct DdragonChampionInfo {
+    key: String,
+    name: String,
+}
+
+impl RiotClient {
+    pub async fn fetch_champion_rotation(&self) -> Result<ChampionRotation> {
+        let url = format!(
+            "https://{}.api.riotgames.com/lol/platform/v3/champion-rotations",
+            self.platform
+        );
+        let resp: RotationResponse = self.get_json(&url).await?;
+        let names = self.load_champion_names().await;
+
+        let resolve = |ids: &[i32]| -> Vec<String> {
+            let mut list: Vec<String> = ids
+                .iter()
+                .map(|id| {
+                    names
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Champion #{id}"))
+                })
+                .collect();
+            list.sort();
+            list
+        };
+
+        Ok(ChampionRotation {
+            free_champions: resolve(&resp.free_champion_ids),
+            new_player_champions: resolve(&resp.free_champion_ids_for_new_players),
+            max_new_player_level: resp.max_new_player_level,
+        })
+    }
+
+    async fn load_champion_names(&self) -> HashMap<i32, String> {
+        {
+            let guard = self.champion_names.read().await;
+            if !guard.is_empty() {
+                return guard.clone();
+            }
+        }
+
+        let versions_raw = match self
+            .get_text_with_retry("https://ddragon.leagueoflegends.com/api/versions.json", false)
+            .await
+        {
+            Ok(raw) => raw,
+            Err(_) => return HashMap::new(),
+        };
+
+        let versions: Vec<String> = serde_json::from_str(&versions_raw).unwrap_or_default();
+        let Some(latest) = versions.first() else {
+            return HashMap::new();
+        };
+
+        let locale = match self.news_locale.to_lowercase().as_str() {
+            "ru-ru" => "ru_RU",
+            "en-us" => "en_US",
+            "en-gb" => "en_GB",
+            "ko-kr" => "ko_KR",
+            _ => "en_US",
+        };
+
+        let ddragon_url = format!(
+            "https://ddragon.leagueoflegends.com/cdn/{latest}/data/{locale}/champion.json"
+        );
+        let Ok(champ_raw) = self.get_text_with_retry(&ddragon_url, false).await else {
+            return HashMap::new();
+        };
+
+        let Ok(parsed) = serde_json::from_str::<DdragonChampions>(&champ_raw) else {
+            return HashMap::new();
+        };
+
+        let mut map = HashMap::with_capacity(parsed.data.len());
+        for info in parsed.data.values() {
+            if let Ok(id) = info.key.parse::<i32>() {
+                map.insert(id, info.name.clone());
+            }
+        }
+
+        if !map.is_empty() {
+            *self.champion_names.write().await = map.clone();
+        }
+        map
+    }
+}

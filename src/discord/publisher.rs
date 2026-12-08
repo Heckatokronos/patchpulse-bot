@@ -1,10 +1,12 @@
+use super::interactions::InteractionStore;
 use crate::error::Result;
 use crate::models::{AlertSeverity, ClashPhaseEvent, Game, NewsArticle, StatusAlert};
 use crate::storage::GuildSettings;
 use chrono::Duration;
 use serenity::all::{
-    ChannelId, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, CreateMessage,
-    CreateScheduledEvent, GuildId, Http, ScheduledEventType, Timestamp,
+    AutoArchiveDuration, ButtonStyle, ChannelId, CreateActionRow, CreateAllowedMentions,
+    CreateButton, CreateEmbed, CreateEmbedFooter, CreateMessage, CreateScheduledEvent,
+    CreateThread, GuildId, Http, ScheduledEventType, Timestamp,
 };
 
 pub struct DiscordPublisher<'a> {
@@ -28,6 +30,22 @@ impl<'a> DiscordPublisher<'a> {
             .url(&alert.status_url)
             .color(color)
             .footer(CreateEmbedFooter::new("League of Legends • Статус серверов"));
+
+        channel
+            .send_message(self.http, CreateMessage::new().embed(embed))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn publish_riot_key_alert(&self, channel: ChannelId) -> Result<()> {
+        let embed = CreateEmbed::new()
+            .title("⚠️ Внимание: истёк или отклоняется Riot API Key")
+            .description(
+                "Riot API вернул ошибку **401/403 Forbidden**.\n\
+                Проверка расписания Clash и ротации чемпионов временно недоступна, пока ключ `RIOT_API_KEY` в `.env` на сервере не будет обновлён.",
+            )
+            .color(0xED4245)
+            .footer(CreateEmbedFooter::new("PatchPulse • Системное уведомление"));
 
         channel
             .send_message(self.http, CreateMessage::new().embed(embed))
@@ -120,10 +138,12 @@ impl<'a> DiscordPublisher<'a> {
         &self,
         settings: &GuildSettings,
         article: &NewsArticle,
+        interactions: &InteractionStore,
     ) -> Result<()> {
         let (target_channel, color, footer_text) = match article.game {
             Game::LeagueOfLegends => (settings.lol_channel, 0xC89B3C, "League of Legends"),
             Game::Deadlock => (settings.deadlock_channel, 0xE05A2B, "Deadlock • Valve"),
+            Game::CounterStrike2 => (settings.cs2_channel, 0xDE9B35, "Counter-Strike 2 • Valve"),
         };
 
         let Some(channel) = target_channel else {
@@ -150,7 +170,32 @@ impl<'a> DiscordPublisher<'a> {
             }
         }
 
-        channel.send_message(self.http, msg).await?;
+        if article.full_description.chars().count() > article.description.chars().count() + 40 {
+            let article_id = interactions
+                .put_article(article.title.clone(), article.full_description.clone())
+                .await;
+            let btn = CreateButton::new(format!("pp_read:{article_id}"))
+                .label("Читать полностью")
+                .style(ButtonStyle::Secondary);
+            msg = msg.components(vec![CreateActionRow::Buttons(vec![btn])]);
+        }
+
+        let sent_msg = channel.send_message(self.http, msg).await?;
+
+        if settings.auto_threads && article.category.is_major_patch() {
+            let thread_name: String = format!("Обсуждение: {}", article.title)
+                .chars()
+                .take(95)
+                .collect();
+            let _ = channel
+                .create_thread_from_message(
+                    self.http,
+                    sent_msg.id,
+                    CreateThread::new(thread_name)
+                        .auto_archive_duration(AutoArchiveDuration::ThreeDays),
+                )
+                .await;
+        }
 
         Ok(())
     }
