@@ -2,8 +2,8 @@ use crate::error::{BotError, Result};
 use crate::storage::StateStore;
 use serenity::all::{ChannelId, Context, GuildId, UserId};
 use songbird::input::File as SongbirdFile;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::process::Command;
 
@@ -91,6 +91,35 @@ async fn check_user_tts_permission(
     Ok(())
 }
 
+fn resolve_effective_voice(configured_voice: &str, text: &str) -> String {
+    let has_cyrillic = text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let has_latin = text.chars().any(|c| c.is_ascii_alphabetic());
+
+    if !has_cyrillic && has_latin && configured_voice.starts_with("ru-RU-") {
+        return "en-US-ChristopherNeural".to_string();
+    }
+    if has_cyrillic && configured_voice.starts_with("en-US-") {
+        return "ru-RU-DmitryNeural".to_string();
+    }
+    configured_voice.to_string()
+}
+
+async fn run_edge_tts(voice: &str, text: &str, out_path: &Path) -> std::result::Result<(), String> {
+    let output = Command::new("edge-tts")
+        .arg(format!("--voice={voice}"))
+        .arg(format!("--text={text}"))
+        .arg("--write-media")
+        .arg(out_path)
+        .output()
+        .await
+        .map_err(|e| format!("Не удалось запустить edge-tts: {e}"))?;
+
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 pub async fn speak_text_for_user(
     ctx: &Context,
     store: &StateStore,
@@ -113,7 +142,8 @@ pub async fn speak_text_for_user(
 
     check_user_tts_permission(ctx, store, guild_id, user_id).await?;
 
-    let voice_id = store.get_user_voice(user_id).await;
+    let configured_voice = store.get_user_voice(user_id).await;
+    let voice_id = resolve_effective_voice(&configured_voice, text);
 
     let manager = songbird::get(ctx)
         .await
@@ -130,25 +160,22 @@ pub async fn speak_text_for_user(
         .as_nanos();
     let out_path: PathBuf = std::env::temp_dir().join(format!("patchpulse_tts_{ts}.mp3"));
 
-    let output = Command::new("edge-tts")
-        .arg("--voice")
-        .arg(&voice_id)
-        .arg("--text")
-        .arg(text)
-        .arg("--write-media")
-        .arg(&out_path)
-        .output()
-        .await
-        .map_err(|e| {
-            BotError::Voice(format!(
-                "Не удалось запустить edge-tts (установите pip install edge-tts на VPS): {e}"
-            ))
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let _ = fs::remove_file(&out_path).await;
-        return Err(BotError::Voice(format!("Ошибка edge-tts: {stderr}")));
+    if let Err(first_err) = run_edge_tts(&voice_id, text, &out_path).await {
+        if first_err.contains("NoAudioReceived") {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let retry_text = if text.ends_with(['.', '!', '?']) {
+                text.to_string()
+            } else {
+                format!("{text}.")
+            };
+            if let Err(second_err) = run_edge_tts(&voice_id, &retry_text, &out_path).await {
+                let _ = fs::remove_file(&out_path).await;
+                return Err(BotError::Voice(format!("Ошибка edge-tts: {second_err}")));
+            }
+        } else {
+            let _ = fs::remove_file(&out_path).await;
+            return Err(BotError::Voice(format!("Ошибка edge-tts: {first_err}")));
+        }
     }
 
     {
