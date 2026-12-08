@@ -1,0 +1,14 @@
+[Unit]
+Description=PatchPulse Discord Bot (LoL & Deadlock)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/patchpulse-bot
+ExecStart=/opt/patchpulse-bot/patchpulse-bot
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
