@@ -537,3 +537,4 @@ pub async fn speak_text_for_user(
 
     Ok((guild_id, channel_id))
 }
+
