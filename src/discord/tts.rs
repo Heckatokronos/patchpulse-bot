@@ -5,12 +5,13 @@ use bytes::{Bytes, BytesMut};
 use reqwest::Client;
 use serde::Serialize;
 use serenity::all::{ChannelId, Context, GuildId, UserId};
-use songbird::input::codecs::Hint; use songbird::input::{AsyncAdapterStream, AudioStream, Input, LiveInput};
+use songbird::input::{AsyncAdapterStream, AudioStream, Input, LiveInput};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use symphonia::core::probe::Hint;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -425,7 +426,6 @@ async fn build_audio_input(
 
         match send_res {
             Ok(mut resp) if resp.status().is_success() => {
-                // Ждём только первый чанк, чтобы сразу отдать поток в Songbird
                 let first_chunk = match resp.chunk().await {
                     Ok(Some(c)) if !c.is_empty() => c,
                     Ok(_) => {
@@ -467,8 +467,14 @@ async fn build_audio_input(
                     }
                 });
 
-                let stream = ReaderStream::new(reader);
-                return Ok(Input::from(stream));
+                let mut hint = Hint::new();
+                hint.with_extension("mp3");
+                let adapter = AsyncAdapterStream::new(Box::new(reader), None);
+                let audio_stream = AudioStream {
+                    input: Box::new(adapter),
+                    hint: Some(hint),
+                };
+                return Ok(Input::Live(LiveInput::Raw(audio_stream), None));
             }
             Ok(resp) => {
                 let err = resp.text().await.unwrap_or_default();
@@ -570,4 +576,3 @@ pub async fn speak_text_for_user(
 
     Ok((guild_id, channel_id))
 }
-
