@@ -470,7 +470,6 @@ async fn build_audio_input(
                 let adapter = AsyncAdapterStream::new(Box::new(source), 64 * 1024);
                 let audio_stream: AudioStream<Box<dyn symphonia::core::io::MediaSource>> = AudioStream {
                     input: Box::new(adapter),
-                    extension: Some("mp3".into()),
                 };
                 return Ok(Input::Live(LiveInput::Raw(audio_stream), None));
             }
@@ -574,4 +573,5 @@ pub async fn speak_text_for_user(
 
     Ok((guild_id, channel_id))
 }
+
 
