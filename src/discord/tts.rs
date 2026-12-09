@@ -5,7 +5,7 @@ use bytes::{Bytes, BytesMut};
 use reqwest::Client;
 use serde::Serialize;
 use serenity::all::{ChannelId, Context, GuildId, UserId};
-use songbird::input::Input;
+use songbird::input::codecs::Hint; use songbird::input::{AsyncAdapterStream, AudioStream, Input, LiveInput};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -16,7 +16,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::time::interval;
-use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 const TTS_RETRY_DELAY_MS: u64 = 200;
@@ -571,3 +570,4 @@ pub async fn speak_text_for_user(
 
     Ok((guild_id, channel_id))
 }
+
