@@ -5,13 +5,12 @@ use bytes::{Bytes, BytesMut};
 use reqwest::Client;
 use serde::Serialize;
 use serenity::all::{ChannelId, Context, GuildId, UserId};
-use songbird::input::{AsyncAdapterStream, AudioStream, Input, LiveInput};
+use songbird::input::{AsyncAdapterStream, AsyncReadOnlySource, AudioStream, Input, LiveInput};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use symphonia::core::probe::Hint;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -467,12 +466,11 @@ async fn build_audio_input(
                     }
                 });
 
-                let mut hint = Hint::new();
-                hint.with_extension("mp3");
-                let adapter = AsyncAdapterStream::new(Box::new(reader), None);
-                let audio_stream = AudioStream {
+                let source = AsyncReadOnlySource::new(reader);
+                let adapter = AsyncAdapterStream::new(Box::new(source), 64 * 1024);
+                let audio_stream: AudioStream<Box<dyn symphonia::core::io::MediaSource>> = AudioStream {
                     input: Box::new(adapter),
-                    hint: Some(hint),
+                    extension: Some("mp3".into()),
                 };
                 return Ok(Input::Live(LiveInput::Raw(audio_stream), None));
             }
@@ -576,3 +574,4 @@ pub async fn speak_text_for_user(
 
     Ok((guild_id, channel_id))
 }
+
