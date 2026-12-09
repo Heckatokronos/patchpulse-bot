@@ -1,22 +1,25 @@
 use crate::config::Config;
 use crate::error::{BotError, Result};
 use crate::storage::StateStore;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use reqwest::Client;
 use serde::Serialize;
 use serenity::all::{ChannelId, Context, GuildId, UserId};
+use songbird::input::Input;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::time::interval;
+use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
-const TTS_RETRY_DELAY_MS: u64 = 250;
+const TTS_RETRY_DELAY_MS: u64 = 200;
 const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 const MAX_RAM_CACHE_ITEMS: usize = 150;
 const SAME_SPEAKER_COOLDOWN_SECS: u64 = 20;
@@ -62,7 +65,7 @@ impl Default for VoiceTracker {
 impl VoiceTracker {
     pub fn new() -> Self {
         let http = Client::builder()
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(8)
             .tcp_nodelay(true)
             .build()
             .expect("Не удалось создать HTTP клиент для TTS");
@@ -88,7 +91,8 @@ impl VoiceTracker {
         let should = match guard.get(&guild_id) {
             Some(&(prev_user, prev_at))
                 if prev_user == user_id
-                    && now.duration_since(prev_at) < Duration::from_secs(SAME_SPEAKER_COOLDOWN_SECS) =>
+                    && now.duration_since(prev_at)
+                        < Duration::from_secs(SAME_SPEAKER_COOLDOWN_SECS) =>
             {
                 false
             }
@@ -250,7 +254,6 @@ async fn check_user_tts_permission(
         return Ok(());
     };
 
-    // Если tts_role не задана в /setup — озвучка доступна всем участникам сервера
     let Some(required_role) = settings.tts_role else {
         return Ok(());
     };
@@ -348,34 +351,6 @@ struct TtsRequest<'a> {
     rate: &'a str,
 }
 
-async fn synth_via_daemon(
-    http: &Client,
-    url: &str,
-    timeout_secs: u64,
-    voice: &str,
-    rate: &str,
-    text: &str,
-) -> std::result::Result<Bytes, String> {
-    let resp = http
-        .post(url)
-        .timeout(Duration::from_secs(timeout_secs))
-        .json(&TtsRequest { text, voice, rate })
-        .send()
-        .await
-        .map_err(|e| format!("daemon connect: {e}"))?;
-
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(body.trim().to_string());
-    }
-
-    let bytes = resp.bytes().await.map_err(|e| format!("daemon read: {e}"))?;
-    if bytes.is_empty() {
-        return Err("NoAudioReceived".to_string());
-    }
-    Ok(bytes)
-}
-
 async fn synth_via_cli(
     bin: &str,
     timeout_secs: u64,
@@ -414,39 +389,111 @@ async fn synth_via_cli(
     Ok(Bytes::from(data))
 }
 
-async fn synthesize_audio(
+async fn build_audio_input(
     cfg: &Config,
-    tracker: &VoiceTracker,
+    tracker: Arc<VoiceTracker>,
     voice_id: &str,
     text: &str,
-) -> Result<Bytes> {
+) -> Result<Input> {
     let key = cache_key(voice_id, &cfg.tts_rate, text);
     if let Some(cached) = tracker.audio_cache.read().await.get(key) {
-        return Ok(cached);
+        return Ok(cached.into());
     }
 
+    let fallback_voice = match voice_id {
+        "ru-RU-DmitryNeural" => "ru-RU-SvetlanaNeural",
+        "ru-RU-SvetlanaNeural" => "ru-RU-DmitryNeural",
+        "en-US-ChristopherNeural" => "en-US-JennyNeural",
+        "en-US-JennyNeural" => "en-US-ChristopherNeural",
+        other => other,
+    };
+
+    let mut attempt_voice = voice_id;
     let mut attempt_text = text.to_string();
+
     for attempt in 0..2 {
-        match synth_via_daemon(
-            &tracker.http,
-            &cfg.tts_daemon_url,
-            cfg.tts_timeout_secs,
-            voice_id,
-            &cfg.tts_rate,
-            &attempt_text,
-        )
-        .await
-        {
-            Ok(audio) => {
-                tracker.audio_cache.write().await.insert(key, audio.clone());
-                return Ok(audio);
+        let send_res = tracker
+            .http
+            .post(&cfg.tts_daemon_url)
+            .timeout(Duration::from_secs(cfg.tts_timeout_secs))
+            .json(&TtsRequest {
+                text: &attempt_text,
+                voice: attempt_voice,
+                rate: &cfg.tts_rate,
+            })
+            .send()
+            .await;
+
+        match send_res {
+            Ok(mut resp) if resp.status().is_success() => {
+                // Ждём только первый чанк, чтобы сразу отдать поток в Songbird
+                let first_chunk = match resp.chunk().await {
+                    Ok(Some(c)) if !c.is_empty() => c,
+                    Ok(_) => {
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
+                            attempt_voice = fallback_voice;
+                            continue;
+                        }
+                        return Err(BotError::Voice("Пустой аудиопоток от edge-tts.".into()));
+                    }
+                    Err(e) => {
+                        return Err(BotError::Voice(format!("Ошибка чтения потока TTS: {e}")));
+                    }
+                };
+
+                let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+                let tracker_clone = Arc::clone(&tracker);
+
+                tokio::spawn(async move {
+                    let mut full_buf = BytesMut::with_capacity(32 * 1024);
+                    full_buf.extend_from_slice(&first_chunk);
+                    if writer.write_all(&first_chunk).await.is_err() {
+                        return;
+                    }
+
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        full_buf.extend_from_slice(&chunk);
+                        if writer.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = writer.shutdown().await;
+                    if !full_buf.is_empty() {
+                        tracker_clone
+                            .audio_cache
+                            .write()
+                            .await
+                            .insert(key, full_buf.freeze());
+                    }
+                });
+
+                let stream = ReaderStream::new(reader);
+                return Ok(Input::from(stream));
             }
-            Err(err) if err.starts_with("daemon connect:") => {
+            Ok(resp) => {
+                let err = resp.text().await.unwrap_or_default();
+                if attempt == 0
+                    && (err.contains("NoAudioReceived")
+                        || err.contains("close code 1006")
+                        || err.contains("closed the connection")
+                        || err.to_lowercase().contains("timed out"))
+                {
+                    tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
+                    attempt_voice = fallback_voice;
+                    if !attempt_text.ends_with(['.', '!', '?']) {
+                        attempt_text.push('.');
+                    }
+                    continue;
+                }
+                return Err(BotError::Voice(format!("Ошибка edge-tts: {}", err.trim())));
+            }
+            Err(err) => {
                 warn!("Локальный edge-tts-daemon недоступен ({err}), используем CLI фолбэк");
                 let audio = synth_via_cli(
                     &cfg.edge_tts_bin,
                     cfg.tts_timeout_secs,
-                    voice_id,
+                    attempt_voice,
                     &cfg.tts_rate,
                     &attempt_text,
                 )
@@ -454,19 +501,7 @@ async fn synthesize_audio(
                 .map_err(|e| BotError::Voice(format!("Ошибка edge-tts: {e}")))?;
 
                 tracker.audio_cache.write().await.insert(key, audio.clone());
-                return Ok(audio);
-            }
-            Err(err)
-                if attempt == 0
-                    && (err.contains("NoAudioReceived") || err.to_lowercase().contains("timed out")) =>
-            {
-                tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-                if !attempt_text.ends_with(['.', '!', '?']) {
-                    attempt_text.push('.');
-                }
-            }
-            Err(err) => {
-                return Err(BotError::Voice(format!("Ошибка edge-tts: {err}")));
+                return Ok(audio.into());
             }
         }
     }
@@ -480,7 +515,7 @@ pub async fn speak_text_for_user(
     ctx: &Context,
     cfg: &Config,
     store: &StateStore,
-    tracker: &VoiceTracker,
+    tracker: &Arc<VoiceTracker>,
     user_id: UserId,
     raw_text: &str,
     announce_author: bool,
@@ -502,17 +537,16 @@ pub async fn speak_text_for_user(
 
     check_user_tts_permission(ctx, store, guild_id, user_id).await?;
 
-    // Определяем язык голоса по самому сообщению (до добавления ника отправителя)
     let configured_voice = store.get_user_voice(user_id).await;
     let voice_id = resolve_effective_voice(&configured_voice, text);
 
-    let spoken_text = if announce_author && tracker.should_announce_speaker(guild_id, user_id).await
-    {
-        let speaker = resolve_speaker_name(ctx, guild_id, user_id).await;
-        format!("{speaker}: {text}")
-    } else {
-        text.to_string()
-    };
+    let spoken_text =
+        if announce_author && tracker.should_announce_speaker(guild_id, user_id).await {
+            let speaker = resolve_speaker_name(ctx, guild_id, user_id).await;
+            format!("{speaker}: {text}")
+        } else {
+            text.to_string()
+        };
 
     let manager = songbird::get(ctx)
         .await
@@ -520,21 +554,20 @@ pub async fn speak_text_for_user(
 
     let (join_res, audio_res) = tokio::join!(
         manager.join(guild_id, channel_id),
-        synthesize_audio(cfg, tracker, &voice_id, &spoken_text),
+        build_audio_input(cfg, Arc::clone(tracker), &voice_id, &spoken_text),
     );
 
     let call_lock = join_res
         .map_err(|e| BotError::Voice(format!("Не удалось зайти в голосовой канал: {e}")))?;
-    let audio_bytes = audio_res?;
+    let audio_input = audio_res?;
 
     {
         let mut call = call_lock.lock().await;
         let _ = symphonia::default::get_probe();
-        call.enqueue_input(audio_bytes.into()).await;
+        call.enqueue_input(audio_input).await;
     }
 
     tracker.touch(guild_id).await;
 
     Ok((guild_id, channel_id))
 }
-

@@ -50,9 +50,11 @@ impl Config {
             tts_timeout_secs: env_parse("TTS_TIMEOUT_SECS", 12),
             tts_max_chars: env_parse("TTS_MAX_CHARS", 500),
             tts_idle_timeout_secs: env_parse("TTS_IDLE_TIMEOUT_SECS", 900),
-            tts_rate: env::var("TTS_RATE").unwrap_or_else(|_| "+15%".into()),
+            tts_rate: env::var("TTS_RATE").unwrap_or_else(|_| "+0%".into()),
             tts_daemon_url: env::var("TTS_DAEMON_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8765/tts".into()),
         }
     }
 }
+
+
