@@ -18,6 +18,8 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         tts::voice(),
         tts::say(),
         tts::leave(),
+        tts::stop(),
     ]
 }
+
 
