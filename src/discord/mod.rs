@@ -84,6 +84,12 @@ impl EventHandler for ComponentHandler {
             }
         });
 
+        tokio::spawn(tts::run_tts_warmup(
+            Arc::clone(&self.cfg),
+            Arc::clone(&self.voice_tracker),
+            self.shutdown_rx.clone(),
+        ));
+
         tokio::spawn(tts::run_idle_watcher(
             ctx,
             Arc::clone(&self.voice_tracker),
@@ -154,4 +160,5 @@ pub fn build_framework(state: AppState) -> poise::Framework<AppState, BotError> 
         })
         .build()
 }
+
 

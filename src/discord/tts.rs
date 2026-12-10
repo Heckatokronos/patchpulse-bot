@@ -18,8 +18,11 @@ use tokio::sync::{watch, Mutex, RwLock};
 use tokio::time::interval;
 use tracing::{info, warn};
 
-const TTS_RETRY_DELAY_MS: u64 = 200;
+const TTS_FIRST_ATTEMPT_TIMEOUT_MS: u64 = 3500;
+const TTS_RETRY_DELAY_MS: u64 = 100;
 const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
+const WARMUP_INTERVAL_SECS: u64 = 45;
+const STREAM_BUFFER_BYTES: usize = 4 * 1024;
 const MAX_RAM_CACHE_ITEMS: usize = 150;
 const SAME_SPEAKER_COOLDOWN_SECS: u64 = 20;
 
@@ -119,6 +122,38 @@ impl VoiceTracker {
                 }
             })
             .collect()
+    }
+}
+
+pub async fn run_tts_warmup(
+    cfg: Arc<Config>,
+    tracker: Arc<VoiceTracker>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = interval(Duration::from_secs(WARMUP_INTERVAL_SECS));
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                // Короткий запрос прогревает пул соединений к демону и TLS/WebSocket маршрут до Microsoft
+                let _ = tracker
+                    .http
+                    .post(&cfg.tts_daemon_url)
+                    .timeout(Duration::from_secs(6))
+                    .json(&TtsRequest {
+                        text: ".",
+                        voice: TtsVoice::DmitryRu.edge_id(),
+                        rate: &cfg.tts_rate,
+                    })
+                    .send()
+                    .await;
+            }
+        }
     }
 }
 
@@ -411,10 +446,17 @@ async fn build_audio_input(
     let mut attempt_text = text.to_string();
 
     for attempt in 0..2 {
+        // Первая попытка с коротким таймаутом 3.5 сек, чтобы при лаге MS сразу уходить на резервный голос
+        let req_timeout = if attempt == 0 {
+            Duration::from_millis(TTS_FIRST_ATTEMPT_TIMEOUT_MS)
+        } else {
+            Duration::from_secs(cfg.tts_timeout_secs)
+        };
+
         let send_res = tracker
             .http
             .post(&cfg.tts_daemon_url)
-            .timeout(Duration::from_secs(cfg.tts_timeout_secs))
+            .timeout(req_timeout)
             .json(&TtsRequest {
                 text: &attempt_text,
                 voice: attempt_voice,
@@ -436,15 +478,20 @@ async fn build_audio_input(
                         return Err(BotError::Voice("Пустой аудиопоток от edge-tts.".into()));
                     }
                     Err(e) => {
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
+                            attempt_voice = fallback_voice;
+                            continue;
+                        }
                         return Err(BotError::Voice(format!("Ошибка чтения потока TTS: {e}")));
                     }
                 };
 
-                let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+                let (mut writer, reader) = tokio::io::duplex(STREAM_BUFFER_BYTES);
                 let tracker_clone = Arc::clone(&tracker);
 
                 tokio::spawn(async move {
-                    let mut full_buf = BytesMut::with_capacity(32 * 1024);
+                    let mut full_buf = BytesMut::with_capacity(16 * 1024);
                     full_buf.extend_from_slice(&first_chunk);
                     if writer.write_all(&first_chunk).await.is_err() {
                         return;
@@ -467,10 +514,11 @@ async fn build_audio_input(
                 });
 
                 let source = AsyncReadOnlySource::new(reader);
-                let adapter = AsyncAdapterStream::new(Box::new(source), 64 * 1024);
-                let audio_stream: AudioStream<Box<dyn symphonia::core::io::MediaSource>> = AudioStream {
-                    input: Box::new(adapter),
-                };
+                let adapter = AsyncAdapterStream::new(Box::new(source), STREAM_BUFFER_BYTES);
+                let audio_stream: AudioStream<Box<dyn symphonia::core::io::MediaSource>> =
+                    AudioStream {
+                        input: Box::new(adapter),
+                    };
                 return Ok(Input::Live(LiveInput::Raw(audio_stream), None));
             }
             Ok(resp) => {
@@ -489,6 +537,14 @@ async fn build_audio_input(
                     continue;
                 }
                 return Err(BotError::Voice(format!("Ошибка edge-tts: {}", err.trim())));
+            }
+            Err(err) if err.is_timeout() && attempt == 0 => {
+                tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
+                attempt_voice = fallback_voice;
+                if !attempt_text.ends_with(['.', '!', '?']) {
+                    attempt_text.push('.');
+                }
+                continue;
             }
             Err(err) => {
                 warn!("Локальный edge-tts-daemon недоступен ({err}), используем CLI фолбэк");
@@ -573,5 +629,3 @@ pub async fn speak_text_for_user(
 
     Ok((guild_id, channel_id))
 }
-
-
