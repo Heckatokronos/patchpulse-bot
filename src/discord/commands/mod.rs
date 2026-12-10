@@ -20,3 +20,4 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         tts::leave(),
     ]
 }
+
