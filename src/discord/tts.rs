@@ -363,14 +363,14 @@ fn normalize_tts_text(raw: &str) -> String {
     let words: Vec<String> = out
         .split_whitespace()
         .map(|w| {
-            let trimmed = w.trim_start_matches(['(', '[', '"', '\'']);
+            let clean_w = w.replace(['"', '«', '»'], ""); let trimmed = clean_w.trim_start_matches(['(', '[', '\'']);
             if trimmed.starts_with("http://")
                 || trimmed.starts_with("https://")
                 || trimmed.starts_with("www.")
             {
                 "ссылка".to_string()
             } else {
-                w.to_string()
+                clean_w
             }
         })
         .collect();
@@ -589,7 +589,7 @@ async fn build_audio_input(
             Ok(resp) => {
                 let err = resp.text().await.unwrap_or_default();
                 if attempt == 0
-                    && (err.contains("NoAudioReceived")
+                    && (err.trim().is_empty() || err.contains("NoAudioReceived")
                         || err.contains("close code 1006")
                         || err.contains("closed the connection")
                         || err.to_lowercase().contains("timed out"))
@@ -721,3 +721,4 @@ pub async fn stop_playback_for_user(
     tracker.touch(guild_id).await;
     Ok(())
 }
+
