@@ -412,11 +412,19 @@ fn resolve_effective_voice(configured_voice: &str, text: &str) -> String {
     let has_cyrillic = text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
     let has_latin = text.chars().any(|c| c.is_ascii_alphabetic());
 
-    if !has_cyrillic && has_latin && configured_voice.starts_with("ru-RU-") {
-        return TtsVoice::ChristopherEn.edge_id().to_string();
+    if !has_cyrillic && has_latin {
+        return match configured_voice {
+            "ru-RU-SvetlanaNeural" => TtsVoice::JennyEn.edge_id().to_string(),
+            "ru-RU-DmitryNeural" => TtsVoice::ChristopherEn.edge_id().to_string(),
+            other => other.to_string(),
+        };
     }
-    if has_cyrillic && configured_voice.starts_with("en-US-") {
-        return TtsVoice::DmitryRu.edge_id().to_string();
+    if has_cyrillic {
+        return match configured_voice {
+            "en-US-JennyNeural" => TtsVoice::SvetlanaRu.edge_id().to_string(),
+            "en-US-ChristopherNeural" => TtsVoice::DmitryRu.edge_id().to_string(),
+            other => other.to_string(),
+        };
     }
     configured_voice.to_string()
 }
@@ -721,4 +729,5 @@ pub async fn stop_playback_for_user(
     tracker.touch(guild_id).await;
     Ok(())
 }
+
 
