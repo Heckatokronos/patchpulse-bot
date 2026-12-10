@@ -75,7 +75,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
 
 /// Остановить текущую озвучку и очистить очередь TTS
 #[poise::command(slash_command)]
-pub async fn stop(ctx: Context<'_>) -> Result<()> {
+pub async fn stop(ctx: Context<'_>) -> std::result::Result<(), crate::error::BotError> {
     crate::discord::tts::stop_playback_for_user(
         ctx.serenity_context(),
         &ctx.data().voice_tracker,
@@ -91,4 +91,5 @@ pub async fn stop(ctx: Context<'_>) -> Result<()> {
     .await?;
     Ok(())
 }
+
 
