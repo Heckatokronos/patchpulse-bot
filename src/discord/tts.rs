@@ -21,8 +21,7 @@ use tracing::{info, warn};
 const TTS_RETRY_DELAY_MS: u64 = 150;
 const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 const WARMUP_INTERVAL_SECS: u64 = 45;
-const STREAM_BUFFER_BYTES: usize = 8 * 1024;
-const MAX_CHUNK_CHARS: usize = 180;
+const STREAM_BUFFER_BYTES: usize = 32 * 1024;
 const MAX_RAM_CACHE_ITEMS: usize = 150;
 const SAME_SPEAKER_COOLDOWN_SECS: u64 = 20;
 
@@ -369,41 +368,6 @@ fn resolve_effective_voice(configured_voice: &str, text: &str) -> String {
     configured_voice.to_string()
 }
 
-/// Разбивает длинный текст на фрагменты до MAX_CHUNK_CHARS по границам предложений или пробелам
-fn split_text_chunks(text: &str) -> Vec<String> {
-    if text.chars().count() <= MAX_CHUNK_CHARS {
-        return vec![text.to_string()];
-    }
-
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-
-    for word in text.split_whitespace() {
-        let word_len = word.chars().count();
-        let cur_len = current.chars().count();
-
-        if cur_len > 0 && cur_len + 1 + word_len > MAX_CHUNK_CHARS {
-            chunks.push(std::mem::take(&mut current));
-        }
-
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(word);
-
-        // Если предложение закончилось и набралось хотя бы 70 символов — фиксируем чанк для быстрого старта
-        if current.chars().count() >= 70 && word.ends_with(['.', '!', '?', ';', '\n']) {
-            chunks.push(std::mem::take(&mut current));
-        }
-    }
-
-    if !current.trim().is_empty() {
-        chunks.push(current);
-    }
-
-    chunks
-}
-
 fn cache_key(voice: &str, rate: &str, text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     voice.hash(&mut hasher);
@@ -479,8 +443,8 @@ async fn build_audio_input(
     let mut attempt_voice = voice_id;
     let mut attempt_text = text.to_string();
 
-    // Динамический таймаут: 4.5 сек + 15 мс на символ (но не выше tts_timeout_secs)
-    let dynamic_ms = (4500 + (text.chars().count() as u64) * 15).min(cfg.tts_timeout_secs * 1000);
+    // Динамический таймаут: 5 сек база + 15 мс на символ (но не меньше cfg.tts_timeout_secs)
+    let dynamic_ms = (5000 + (text.chars().count() as u64) * 15).max(cfg.tts_timeout_secs * 1000);
 
     for attempt in 0..2 {
         let req_timeout = if attempt == 0 {
@@ -527,25 +491,38 @@ async fn build_audio_input(
                 let tracker_clone = Arc::clone(&tracker);
 
                 tokio::spawn(async move {
-                    let mut full_buf = BytesMut::with_capacity(16 * 1024);
+                    let mut full_buf = BytesMut::with_capacity(32 * 1024);
                     full_buf.extend_from_slice(&first_chunk);
                     if writer.write_all(&first_chunk).await.is_err() {
                         return;
                     }
 
-                    while let Ok(Some(chunk)) = resp.chunk().await {
-                        full_buf.extend_from_slice(&chunk);
-                        if writer.write_all(&chunk).await.is_err() {
-                            return;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                full_buf.extend_from_slice(&chunk);
+                                if writer.write_all(&chunk).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(None) => {
+                                let _ = writer.flush().await;
+                                let _ = writer.shutdown().await;
+                                if !full_buf.is_empty() {
+                                    tracker_clone
+                                        .audio_cache
+                                        .write()
+                                        .await
+                                        .insert(key, full_buf.freeze());
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                warn!("Поток TTS прервался во время передачи: {e}");
+                                let _ = writer.shutdown().await;
+                                break;
+                            }
                         }
-                    }
-                    let _ = writer.shutdown().await;
-                    if !full_buf.is_empty() {
-                        tracker_clone
-                            .audio_cache
-                            .write()
-                            .await
-                            .insert(key, full_buf.freeze());
                     }
                 });
 
@@ -642,55 +619,26 @@ pub async fn speak_text_for_user(
             text.to_string()
         };
 
-    let chunks = split_text_chunks(&spoken_text);
-    let mut iter = chunks.into_iter();
-    let first_part = iter.next().unwrap_or_default();
-
     let manager = songbird::get(ctx)
         .await
         .ok_or_else(|| BotError::Voice("Голосовой менеджер Songbird не инициализирован.".into()))?;
 
-    let (join_res, first_audio_res) = tokio::join!(
+    let (join_res, audio_res) = tokio::join!(
         manager.join(guild_id, channel_id),
-        build_audio_input(cfg, Arc::clone(tracker), &voice_id, &first_part),
+        build_audio_input(cfg, Arc::clone(tracker), &voice_id, &spoken_text),
     );
 
     let call_lock = join_res
         .map_err(|e| BotError::Voice(format!("Не удалось зайти в голосовой канал: {e}")))?;
-    let first_input = first_audio_res?;
+    let audio_input = audio_res?;
 
     {
         let mut call = call_lock.lock().await;
         let _ = symphonia::default::get_probe();
-        call.enqueue_input(first_input).await;
+        call.enqueue_input(audio_input).await;
     }
 
     tracker.touch(guild_id).await;
-
-    // Остальные предложения длинного текста синтезируем и докидываем в очередь в фоне,
-    // пока бот уже произносит первый фрагмент
-    let rest_parts: Vec<String> = iter.collect();
-    if !rest_parts.is_empty() {
-        let cfg_clone = cfg.clone();
-        let tracker_clone = Arc::clone(tracker);
-        tokio::spawn(async move {
-            for part in rest_parts {
-                match build_audio_input(&cfg_clone, Arc::clone(&tracker_clone), &voice_id, &part)
-                    .await
-                {
-                    Ok(input) => {
-                        let mut call = call_lock.lock().await;
-                        call.enqueue_input(input).await;
-                        tracker_clone.touch(guild_id).await;
-                    }
-                    Err(e) => {
-                        warn!("Ошибка синтеза продолжения длинного TTS-сообщения: {e}");
-                        break;
-                    }
-                }
-            }
-        });
-    }
 
     Ok((guild_id, channel_id))
 }
