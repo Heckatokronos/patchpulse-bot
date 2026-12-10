@@ -86,6 +86,10 @@ impl VoiceTracker {
             .insert(guild_id, Instant::now());
     }
 
+    pub async fn has_active_voices(&self) -> bool {
+        !self.last_activity.lock().await.is_empty()
+    }
+
     pub async fn should_announce_speaker(&self, guild_id: GuildId, user_id: UserId) -> bool {
         let now = Instant::now();
         let mut guard = self.last_speaker.lock().await;
@@ -139,6 +143,10 @@ pub async fn run_tts_warmup(
                 }
             }
             _ = ticker.tick() => {
+                // Греем маршрут до Microsoft только пока бот реально находится в войс-канале
+                if !tracker.has_active_voices().await {
+                    continue;
+                }
                 let _ = tracker
                     .http
                     .post(&cfg.tts_daemon_url)
@@ -325,6 +333,51 @@ fn sanitize_speaker_name(raw: &str) -> String {
     collapsed.chars().take(24).collect()
 }
 
+/// Заменяет URL на "ссылка", кастомные эмодзи <:name:id> на имя, а теги <@id> убирает
+fn normalize_tts_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == '<' {
+            if let Some(end_offset) = chars[i..].iter().position(|&c| c == '>') {
+                let tag: String = chars[i + 1..i + end_offset].iter().collect();
+                if let Some(rest) = tag.strip_prefix(':').or_else(|| tag.strip_prefix("a:")) {
+                    if let Some((name, _id)) = rest.split_once(':') {
+                        out.push_str(&name.replace('_', " "));
+                    }
+                    i += end_offset + 1;
+                    continue;
+                }
+                if tag.starts_with('@') || tag.starts_with('#') {
+                    i += end_offset + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    let words: Vec<String> = out
+        .split_whitespace()
+        .map(|w| {
+            let trimmed = w.trim_start_matches(['(', '[', '"', '\'']);
+            if trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("www.")
+            {
+                "ссылка".to_string()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect();
+
+    words.join(" ")
+}
+
 async fn resolve_speaker_name(ctx: &Context, guild_id: GuildId, user_id: UserId) -> String {
     if let Some(guild) = ctx.cache.guild(guild_id) {
         if let Some(member) = guild.members.get(&user_id) {
@@ -443,7 +496,6 @@ async fn build_audio_input(
     let mut attempt_voice = voice_id;
     let mut attempt_text = text.to_string();
 
-    // Динамический таймаут: 5 сек база + 15 мс на символ (но не меньше cfg.tts_timeout_secs)
     let dynamic_ms = (5000 + (text.chars().count() as u64) * 15).max(cfg.tts_timeout_secs * 1000);
 
     for attempt in 0..2 {
@@ -591,7 +643,8 @@ pub async fn speak_text_for_user(
     raw_text: &str,
     announce_author: bool,
 ) -> Result<(GuildId, ChannelId)> {
-    let text = raw_text.trim();
+    let normalized = normalize_tts_text(raw_text);
+    let text = normalized.trim();
     if text.is_empty() {
         return Err(BotError::Voice("Текст для озвучки пуст.".into()));
     }
@@ -641,4 +694,30 @@ pub async fn speak_text_for_user(
     tracker.touch(guild_id).await;
 
     Ok((guild_id, channel_id))
+}
+
+pub async fn stop_playback_for_user(
+    ctx: &Context,
+    tracker: &VoiceTracker,
+    user_id: UserId,
+) -> Result<()> {
+    let (guild_id, _) = find_user_voice_channel(ctx, user_id).ok_or_else(|| {
+        BotError::Voice("Ты сейчас не находишься ни в одном голосовом канале на сервере.".into())
+    })?;
+
+    let manager = songbird::get(ctx)
+        .await
+        .ok_or_else(|| BotError::Voice("Голосовой менеджер Songbird не инициализирован.".into()))?;
+
+    let Some(call_lock) = manager.get(guild_id) else {
+        return Err(BotError::Voice("Бот сейчас не подключён к голосовому каналу.".into()));
+    };
+
+    {
+        let mut call = call_lock.lock().await;
+        call.stop();
+    }
+
+    tracker.touch(guild_id).await;
+    Ok(())
 }

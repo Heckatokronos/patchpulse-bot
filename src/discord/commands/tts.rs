@@ -72,3 +72,23 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
+
+/// Остановить текущую озвучку и очистить очередь TTS
+#[poise::command(slash_command)]
+pub async fn stop(ctx: Context<'_>) -> Result<()> {
+    crate::discord::tts::stop_playback_for_user(
+        ctx.serenity_context(),
+        &ctx.data().voice_tracker,
+        ctx.author().id,
+    )
+    .await?;
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content("⏹️ Озвучка остановлена, очередь очищена.")
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
