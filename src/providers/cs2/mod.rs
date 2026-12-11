@@ -1,6 +1,7 @@
+use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS};
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
-use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS}; use crate::providers::text::clean_rich_text;
+use crate::providers::text::{clean_rich_text, extract_steam_news_content};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::time::Duration;
@@ -107,14 +108,17 @@ impl Cs2Client {
             .newsitems
             .into_iter()
             .filter(|i| i.feedname == "steam_community_announcements")
-            .map(|i| NewsArticle {
-                game: Game::CounterStrike2,
-                category: NewsCategory::from_title_and_url(&i.title, &i.url),
-                url: i.url,
-                title: i.title,
-                description: clean_rich_text(&i.contents, 1400, true, false),
-                full_description: clean_rich_text(&i.contents, 3900, true, false),
-                image_url: None,
+            .map(|i| {
+                let (cleaned_body, image_url) = extract_steam_news_content(&i.contents);
+                NewsArticle {
+                    game: Game::CounterStrike2,
+                    category: NewsCategory::from_title_and_url(&i.title, &i.url),
+                    url: i.url,
+                    title: i.title,
+                    description: clean_rich_text(&cleaned_body, 1400, true, false),
+                    full_description: clean_rich_text(&cleaned_body, 3900, true, false),
+                    image_url,
+                }
             })
             .collect();
 
@@ -127,4 +131,3 @@ impl Default for Cs2Client {
         Self::new()
     }
 }
-

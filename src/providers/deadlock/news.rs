@@ -1,6 +1,7 @@
 use super::DeadlockClient;
 use crate::error::{BotError, Result};
-use crate::models::{Game, NewsArticle, NewsCategory}; use crate::providers::text::clean_rich_text;
+use crate::models::{Game, NewsArticle, NewsCategory};
+use crate::providers::text::{clean_rich_text, extract_steam_news_content};
 use serde::Deserialize;
 
 const DEADLOCK_APP_ID: u32 = 1422450;
@@ -85,14 +86,17 @@ impl DeadlockClient {
             .newsitems
             .into_iter()
             .filter(|i| i.feedname == "steam_community_announcements")
-            .map(|i| NewsArticle {
-                game: Game::Deadlock,
-                category: NewsCategory::from_title_and_url(&i.title, &i.url),
-                url: i.url,
-                title: i.title,
-                description: clean_rich_text(&i.contents, 1400, true, false),
-                full_description: clean_rich_text(&i.contents, 3900, true, false),
-                image_url: None,
+            .map(|i| {
+                let (cleaned_body, image_url) = extract_steam_news_content(&i.contents);
+                NewsArticle {
+                    game: Game::Deadlock,
+                    category: NewsCategory::from_title_and_url(&i.title, &i.url),
+                    url: i.url,
+                    title: i.title,
+                    description: clean_rich_text(&cleaned_body, 1400, true, false),
+                    full_description: clean_rich_text(&cleaned_body, 3900, true, false),
+                    image_url,
+                }
             })
             .collect();
 
@@ -106,5 +110,3 @@ fn child_text(node: roxmltree::Node, tag: &str) -> Option<String> {
         .and_then(|n| n.text())
         .map(|s| s.trim().to_string())
 }
-
-
