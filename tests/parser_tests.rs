@@ -33,7 +33,10 @@ fn deadlock_snippet_splits_divs_and_sub_bullets() {
     let lines: Vec<&str> = cleaned.lines().collect();
     assert_eq!(lines[0], "• Base gun damage increased by 4%");
     assert_eq!(lines[1], "• Mid-Boss timer changed");
-    assert_eq!(lines[2], "  ◦ Note: The different audio tracks authored are 6s and 9s.");
+    assert_eq!(
+        lines[2],
+        "  ◦ Note: The different audio tracks authored are 6s and 9s."
+    );
 }
 
 #[test]

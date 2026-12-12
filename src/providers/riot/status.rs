@@ -40,8 +40,9 @@ impl RiotClient {
             self.platform
         );
         let data: StatusResponse = self.get_json(&url).await?;
+        let locale = self.ddragon_locale();
         let public_url = format!(
-            "https://status.riotgames.com/lol?region={}&locale=ru_RU",
+            "https://status.riotgames.com/lol?region={}&locale={locale}",
             self.platform
         );
 
@@ -60,10 +61,10 @@ impl RiotClient {
             let latest = entry.updates.first();
             let update_id = latest.map(|u| u.id).unwrap_or(entry.id);
 
-            let title = pick_locale(&entry.titles)
+            let title = pick_locale(&entry.titles, locale)
                 .unwrap_or_else(|| "Уведомление сервера Riot Games".into());
             let description = latest
-                .and_then(|u| pick_locale(&u.translations))
+                .and_then(|u| pick_locale(&u.translations, locale))
                 .unwrap_or_default();
 
             alerts.push(StatusAlert {
@@ -79,10 +80,11 @@ impl RiotClient {
     }
 }
 
-fn pick_locale(items: &[LocalizedText]) -> Option<String> {
+fn pick_locale(items: &[LocalizedText], preferred: &str) -> Option<String> {
     items
         .iter()
-        .find(|t| t.locale == "ru_RU")
+        .find(|t| t.locale == preferred)
+        .or_else(|| items.iter().find(|t| t.locale == "en_US"))
         .or_else(|| items.first())
         .map(|t| t.content.clone())
 }

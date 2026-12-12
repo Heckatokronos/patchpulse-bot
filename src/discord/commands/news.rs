@@ -1,8 +1,9 @@
 use crate::discord::components_v2::{container, reply_v2_deferred, separator, text_display};
-use crate::discord::interactions::build_lfg_v2_components;
+use crate::discord::interactions::{build_lfg_v2_components, LfgCardState};
 use crate::discord::publisher::DiscordPublisher;
 use crate::discord::Context;
 use crate::error::BotError;
+use crate::models::Game;
 use crate::providers::text::truncate_with_ellipsis;
 use std::collections::HashMap;
 
@@ -37,11 +38,7 @@ fn url_matches_target(url: &str, target: NewsTarget) -> bool {
 }
 
 /// Принудительно проверить или перевыгрузить последние новости
-#[poise::command(
-    slash_command,
-    guild_only,
-    required_permissions = "ADMINISTRATOR"
-)]
+#[poise::command(slash_command, guild_only, required_permissions = "ADMINISTRATOR")]
 pub async fn news(
     ctx: Context<'_>,
     #[description = "Какие новости проверить (по умолчанию: все)"] game: Option<NewsTarget>,
@@ -59,13 +56,32 @@ pub async fn news(
     let target = game.unwrap_or(NewsTarget::All);
     let reset = reset_cache.unwrap_or(false);
     if reset {
-        if matches!(target, NewsTarget::All) {
-            ctx.data().store.clear_seen_news(guild_id).await?;
-        } else {
-            ctx.data()
-                .store
-                .clear_seen_news_matching(guild_id, |url| url_matches_target(url, target))
-                .await?;
+        match target {
+            NewsTarget::All => ctx.data().store.clear_seen_news(guild_id).await?,
+            NewsTarget::Lol => {
+                ctx.data()
+                    .store
+                    .clear_seen_news_for_game(guild_id, Game::LeagueOfLegends, |url| {
+                        url_matches_target(url, NewsTarget::Lol)
+                    })
+                    .await?;
+            }
+            NewsTarget::Deadlock => {
+                ctx.data()
+                    .store
+                    .clear_seen_news_for_game(guild_id, Game::Deadlock, |url| {
+                        url_matches_target(url, NewsTarget::Deadlock)
+                    })
+                    .await?;
+            }
+            NewsTarget::Cs2 => {
+                ctx.data()
+                    .store
+                    .clear_seen_news_for_game(guild_id, Game::CounterStrike2, |url| {
+                        url_matches_target(url, NewsTarget::Cs2)
+                    })
+                    .await?;
+            }
         }
     }
 
@@ -81,7 +97,14 @@ pub async fn news(
     if matches!(target, NewsTarget::All | NewsTarget::Lol) && settings.lol_channel.is_some() {
         let articles = ctx.data().riot.fetch_latest_news(limit).await?;
         lol_sent = publisher
-            .deliver_news_for_guild(store, interactions, delivery_gate, guild_id, &articles, reset)
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                &articles,
+                reset,
+            )
             .await?;
     }
 
@@ -90,14 +113,28 @@ pub async fn news(
     {
         let articles = ctx.data().deadlock.fetch_latest_news(limit).await?;
         deadlock_sent = publisher
-            .deliver_news_for_guild(store, interactions, delivery_gate, guild_id, &articles, reset)
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                &articles,
+                reset,
+            )
             .await?;
     }
 
     if matches!(target, NewsTarget::All | NewsTarget::Cs2) && settings.cs2_channel.is_some() {
         let articles = ctx.data().cs2.fetch_latest_news(limit).await?;
         cs2_sent = publisher
-            .deliver_news_for_guild(store, interactions, delivery_gate, guild_id, &articles, reset)
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                &articles,
+                reset,
+            )
             .await?;
     }
 
@@ -137,7 +174,17 @@ pub async fn clash_lfg(
 
     let components = build_lfg_v2_components(&cup_name, &HashMap::new());
     if let Some(msg) = reply_v2_deferred(ctx, components, false).await? {
-        ctx.data().interactions.register_lfg(msg.id, cup_name).await;
+        ctx.data()
+            .interactions
+            .save_lfg_card_durable(
+                &ctx.data().store,
+                msg.id,
+                LfgCardState {
+                    title: cup_name,
+                    slots: HashMap::new(),
+                },
+            )
+            .await;
     }
 
     Ok(())
@@ -167,9 +214,7 @@ pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
     let components = vec![container(
         0xC89B3C,
         vec![
-            text_display(
-                "-# League of Legends • Data Dragon\n## 🔄 Бесплатная ротация чемпионов",
-            ),
+            text_display("-# League of Legends • Data Dragon\n## 🔄 Бесплатная ротация чемпионов"),
             separator(true, 1),
             text_display(format!(
                 "**Основной пул ({}):**\n{main_list}",

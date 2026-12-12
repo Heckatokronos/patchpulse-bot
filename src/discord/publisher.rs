@@ -80,7 +80,9 @@ impl<'a> DiscordPublisher<'a> {
             || alert.status_url.starts_with("https://")
         {
             section(
-                vec![text_display(format!("-# {badge} • League of Legends\n### {title}"))],
+                vec![text_display(format!(
+                    "-# {badge} • League of Legends\n### {title}"
+                ))],
                 button_link(&alert.status_url, "Статус Riot"),
             )
         } else {
@@ -154,13 +156,14 @@ impl<'a> DiscordPublisher<'a> {
         let (start_ts, end_ts) = Self::clash_timestamps(event)?;
         let description = Self::format_clash_description(event);
         let event_name = truncate_with_ellipsis(&event.cup_title, 100);
-        let scheduled =
-            CreateScheduledEvent::new(ScheduledEventType::Voice, event_name, start_ts)
-                .end_time(end_ts)
-                .channel_id(voice_channel)
-                .description(truncate_with_ellipsis(&description, 1000));
+        let scheduled = CreateScheduledEvent::new(ScheduledEventType::Voice, event_name, start_ts)
+            .end_time(end_ts)
+            .channel_id(voice_channel)
+            .description(truncate_with_ellipsis(&description, 1000));
 
-        let created = guild_id.create_scheduled_event(self.http, scheduled).await?;
+        let created = guild_id
+            .create_scheduled_event(self.http, scheduled)
+            .await?;
         Ok(created.id)
     }
 
@@ -244,7 +247,10 @@ impl<'a> DiscordPublisher<'a> {
 
         if let Some(voice_channel) = settings.clash_voice_channel {
             match state.event_id {
-                None => match self.create_clash_event(guild_id, voice_channel, event).await {
+                None => match self
+                    .create_clash_event(guild_id, voice_channel, event)
+                    .await
+                {
                     Ok(ev_id) => {
                         state.event_id = Some(ev_id);
                         state.start_time_unix = start_unix;
@@ -259,6 +265,9 @@ impl<'a> DiscordPublisher<'a> {
                             })
                             .await
                         {
+                            store
+                                .record_unflushed_clash_event(guild_id, event.phase_id, ev_id)
+                                .await;
                             error!(
                                 "Не удалось сохранить event_id Clash ({ev_id}) для {guild_id}: {e}"
                             );
@@ -290,7 +299,9 @@ impl<'a> DiscordPublisher<'a> {
                             }
                         }
                         Err(e) => {
-                            warn!("Не удалось обновить событие Clash ({ev_id}) для {guild_id}: {e}");
+                            warn!(
+                                "Не удалось обновить событие Clash ({ev_id}) для {guild_id}: {e}"
+                            );
                         }
                     }
                 }
@@ -318,6 +329,9 @@ impl<'a> DiscordPublisher<'a> {
                             })
                             .await
                         {
+                            store
+                                .record_unflushed_clash_announced(guild_id, event.phase_id)
+                                .await;
                             error!("Не удалось отметить анонс Clash для {guild_id}: {e}");
                         }
                     }
@@ -358,7 +372,9 @@ impl<'a> DiscordPublisher<'a> {
                     );
                 }
                 Err(e) => {
-                    warn!("Не удалось удалить отменённое событие Clash ({ev_id}) для {guild_id}: {e}");
+                    warn!(
+                        "Не удалось удалить отменённое событие Clash ({ev_id}) для {guild_id}: {e}"
+                    );
                 }
             }
         }
@@ -570,12 +586,22 @@ impl<'a> DiscordPublisher<'a> {
                 continue;
             };
 
-            if !ignore_seen && store.is_news_seen(guild_id, &article.url).await {
+            if !ignore_seen
+                && store
+                    .is_game_news_seen(guild_id, article.game, &article.url)
+                    .await
+            {
                 continue;
             }
 
             self.publish_news(&settings, article, interactions).await?;
-            if let Err(e) = store.mark_news_seen(guild_id, article.url.clone()).await {
+            if let Err(e) = store
+                .mark_game_news_seen(guild_id, article.game, article.url.clone())
+                .await
+            {
+                store
+                    .record_unflushed_news(guild_id, article.url.clone())
+                    .await;
                 error!(
                     "Новость {} отправлена на {guild_id}, но не удалось сохранить отметку в state.json: {e}",
                     article.url

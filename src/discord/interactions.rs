@@ -1,13 +1,15 @@
 use super::commands::diagnostics::{build_health_v2_components, build_status_v2_components};
 use super::components_v2::{
-    action_row, button_action, button_link, container, respond_v2_message, respond_v2_update,
-    section, separator, text_display, V2ButtonStyle,
+    action_row, button_action, button_link, container, defer_v2_update,
+    edit_v2_interaction_response, respond_v2_message, respond_v2_update, section, separator,
+    text_display, V2ButtonStyle,
 };
 use crate::error::Result;
 use crate::models::BotMetrics;
 use crate::providers::riot::RiotClient;
 use crate::providers::text::truncate_with_ellipsis;
-use crate::storage::StateStore;
+use crate::storage::{PersistedLfgCard, StateStore};
+use chrono::Utc;
 use serde_json::Value;
 use serenity::all::{
     ButtonStyle, ComponentInteraction, Context, CreateActionRow, CreateButton, CreateEmbed,
@@ -17,6 +19,7 @@ use serenity::all::{
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
+use tracing::warn;
 
 pub const READ_ARTICLE_PREFIX: &str = "pp_read:";
 pub const LFG_PREFIX: &str = "pp_lfg:";
@@ -131,6 +134,50 @@ impl InteractionStore {
             },
         )
         .await;
+    }
+
+    pub async fn load_lfg_card_durable(
+        &self,
+        state_store: &StateStore,
+        message_id: MessageId,
+    ) -> Option<LfgCardState> {
+        if let Some(cached) = self.get_lfg_card(message_id).await {
+            return Some(cached);
+        }
+        let persisted = state_store.get_lfg_card(message_id).await?;
+        let mut slots = HashMap::new();
+        for (code, uid) in persisted.slots {
+            if let Some(role) = ClashRole::from_code(&code) {
+                slots.insert(role, uid);
+            }
+        }
+        let card = LfgCardState {
+            title: persisted.title,
+            slots,
+        };
+        self.set_lfg_card(message_id, card.clone()).await;
+        Some(card)
+    }
+
+    pub async fn save_lfg_card_durable(
+        &self,
+        state_store: &StateStore,
+        message_id: MessageId,
+        card: LfgCardState,
+    ) {
+        let persisted = PersistedLfgCard {
+            title: card.title.clone(),
+            slots: card
+                .slots
+                .iter()
+                .map(|(role, &uid)| (role.code().to_string(), uid))
+                .collect(),
+            updated_at: Utc::now().timestamp(),
+        };
+        self.set_lfg_card(message_id, card).await;
+        if let Err(e) = state_store.upsert_lfg_card(message_id, persisted).await {
+            warn!("Не удалось сохранить LFG-карточку {message_id} в state.json: {e}");
+        }
     }
 
     async fn lfg_lock(&self, message_id: MessageId) -> Arc<Mutex<()>> {
@@ -332,11 +379,11 @@ pub fn build_lfg_components() -> Vec<CreateActionRow> {
             .style(ButtonStyle::Secondary),
     ]);
 
-    let row2 = CreateActionRow::Buttons(vec![
-        CreateButton::new(format!("{LFG_PREFIX}{LFG_ACTION_LEAVE}"))
-            .label("Покинуть состав")
-            .style(ButtonStyle::Danger),
-    ]);
+    let row2 = CreateActionRow::Buttons(vec![CreateButton::new(format!(
+        "{LFG_PREFIX}{LFG_ACTION_LEAVE}"
+    ))
+    .label("Покинуть состав")
+    .style(ButtonStyle::Danger)]);
 
     vec![row1, row2]
 }
@@ -375,6 +422,8 @@ pub async fn handle_component_interaction(
     let custom_id = interaction.data.custom_id.as_str();
 
     if custom_id == REFRESH_STATUS_ID {
+        // Сначала подтверждаем взаимодействие (type 6), чтобы не упереться в 3-секундный лимит Discord
+        defer_v2_update(&ctx.http, interaction).await?;
         let components = match riot.fetch_status().await {
             Ok(alerts) => build_status_v2_components(&alerts, &riot.platform),
             Err(e) => vec![container(
@@ -392,7 +441,7 @@ pub async fn handle_component_interaction(
                 ],
             )],
         };
-        respond_v2_update(&ctx.http, interaction, components).await?;
+        edit_v2_interaction_response(&ctx.http, interaction, components).await?;
         return Ok(());
     }
 
@@ -496,15 +545,15 @@ pub async fn handle_component_interaction(
             return Ok(());
         }
 
-        // Новая Components V2 карточка LFG
-        let Some(mut card) = store.get_lfg_card(msg_id).await else {
+        // Новая Components V2 карточка LFG (с восстановлением из state.json после перезапуска)
+        let Some(mut card) = store.load_lfg_card_durable(state_store, msg_id).await else {
             interaction
                 .create_response(
                     &ctx.http,
                     CreateInteractionResponse::Message(
                         CreateInteractionResponseMessage::new()
                             .content(
-                                "Эта карточка сбора команды устарела после перезапуска бота - создайте новую через `/clash_lfg`.",
+                                "Эта карточка сбора команды уже вытеснена из истории - создайте новую через `/clash_lfg`.",
                             )
                             .ephemeral(true),
                     ),
@@ -531,7 +580,7 @@ pub async fn handle_component_interaction(
 
         let updated_components = build_lfg_v2_components(&card.title, &card.slots);
         respond_v2_update(&ctx.http, interaction, updated_components).await?;
-        store.set_lfg_card(msg_id, card).await;
+        store.save_lfg_card_durable(state_store, msg_id, card).await;
     }
 
     Ok(())

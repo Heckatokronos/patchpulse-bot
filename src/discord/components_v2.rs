@@ -189,6 +189,27 @@ pub async fn respond_v2_update(
     Ok(())
 }
 
+/// Мгновенно подтверждает нажатие кнопки с отложенным обновлением карточки (callback type 6),
+/// чтобы не упереться в 3-секундный лимит Discord при внешнем HTTP-запросе.
+pub async fn defer_v2_update(http: &Http, interaction: &ComponentInteraction) -> Result<()> {
+    let body = json!({ "type": 6 });
+    http.create_interaction_response(interaction.id, &interaction.token, &body, vec![])
+        .await?;
+    Ok(())
+}
+
+/// Завершает отложенное обновление карточки Components V2 после `defer_v2_update`.
+pub async fn edit_v2_interaction_response(
+    http: &Http,
+    interaction: &ComponentInteraction,
+    components: Vec<Value>,
+) -> Result<()> {
+    let payload = build_message_payload(components, false, &[]);
+    http.edit_original_interaction_response(&interaction.token, &payload, vec![])
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

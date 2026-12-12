@@ -49,7 +49,8 @@ pub async fn say(
     .await
     {
         Ok((_, ch_id)) => {
-            ctx.say(format!("🔊 Добавлено в очередь для <#{ch_id}>.")).await?;
+            ctx.say(format!("🔊 Добавлено в очередь для <#{ch_id}>."))
+                .await?;
         }
         Err(e) => {
             ctx.say(format!("❌ {e}")).await?;
@@ -62,8 +63,8 @@ pub async fn say(
 #[poise::command(slash_command, guild_only)]
 pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     let guild_id = ctx.guild_id().expect("Команда только для сервера");
-    let left = leave_voice_channel(ctx.serenity_context(), &ctx.data().voice_tracker, guild_id)
-        .await?;
+    let left =
+        leave_voice_channel(ctx.serenity_context(), &ctx.data().voice_tracker, guild_id).await?;
 
     if left {
         ctx.say("👋 Вышел из голосового канала.").await?;

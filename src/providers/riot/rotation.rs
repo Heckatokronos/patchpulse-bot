@@ -57,43 +57,45 @@ impl RiotClient {
     }
 
     async fn load_champion_names(&self) -> HashMap<i32, String> {
-        {
+        const CHAMPION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+        let stale_fallback = {
             let guard = self.champion_names.read().await;
-            if !guard.is_empty() {
-                return guard.clone();
+            if let Some((fetched_at, map)) = guard.as_ref() {
+                if !map.is_empty() && fetched_at.elapsed() < CHAMPION_CACHE_TTL {
+                    return map.clone();
+                }
+                Some(map.clone())
+            } else {
+                None
             }
-        }
+        };
 
         let versions_raw = match self
-            .get_text_with_retry("https://ddragon.leagueoflegends.com/api/versions.json", false)
+            .get_text_with_retry(
+                "https://ddragon.leagueoflegends.com/api/versions.json",
+                false,
+            )
             .await
         {
             Ok(raw) => raw,
-            Err(_) => return HashMap::new(),
+            Err(_) => return stale_fallback.unwrap_or_default(),
         };
 
         let versions: Vec<String> = serde_json::from_str(&versions_raw).unwrap_or_default();
         let Some(latest) = versions.first() else {
-            return HashMap::new();
+            return stale_fallback.unwrap_or_default();
         };
 
-        let locale = match self.news_locale.to_lowercase().as_str() {
-            "ru-ru" => "ru_RU",
-            "en-us" => "en_US",
-            "en-gb" => "en_GB",
-            "ko-kr" => "ko_KR",
-            _ => "en_US",
-        };
-
-        let ddragon_url = format!(
-            "https://ddragon.leagueoflegends.com/cdn/{latest}/data/{locale}/champion.json"
-        );
+        let locale = self.ddragon_locale();
+        let ddragon_url =
+            format!("https://ddragon.leagueoflegends.com/cdn/{latest}/data/{locale}/champion.json");
         let Ok(champ_raw) = self.get_text_with_retry(&ddragon_url, false).await else {
-            return HashMap::new();
+            return stale_fallback.unwrap_or_default();
         };
 
         let Ok(parsed) = serde_json::from_str::<DdragonChampions>(&champ_raw) else {
-            return HashMap::new();
+            return stale_fallback.unwrap_or_default();
         };
 
         let mut map = HashMap::with_capacity(parsed.data.len());
@@ -104,9 +106,11 @@ impl RiotClient {
         }
 
         if !map.is_empty() {
-            *self.champion_names.write().await = map.clone();
+            *self.champion_names.write().await = Some((std::time::Instant::now(), map.clone()));
+            map
+        } else {
+            stale_fallback.unwrap_or_default()
         }
-        map
     }
 }
 

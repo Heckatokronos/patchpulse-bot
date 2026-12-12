@@ -1,9 +1,7 @@
 use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS};
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
-use crate::providers::text::{
-    clean_rich_text, extract_steam_news_content, truncate_with_ellipsis,
-};
+use crate::providers::text::{clean_rich_text, extract_steam_news_content, truncate_with_ellipsis};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::time::Duration;

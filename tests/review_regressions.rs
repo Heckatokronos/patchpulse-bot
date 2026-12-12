@@ -2,13 +2,13 @@
 //! Не требуют подключения к Discord, Riot API или внешнего TTS-демона.
 
 use chrono::{Duration as Span, Utc};
-use patchpulse_bot::discord::interactions::InteractionStore;
+use patchpulse_bot::discord::interactions::{ClashRole, InteractionStore, LfgCardState};
 use patchpulse_bot::discord::publisher::{DiscordPublisher, NewsDeliveryGate};
 use patchpulse_bot::discord::tts::clear_call_queue;
 use patchpulse_bot::models::{ClashPhaseEvent, Game, NewsArticle, NewsCategory};
 use patchpulse_bot::providers::text::{clean_rich_text, extract_steam_news_content};
 use patchpulse_bot::storage::{GuildSettings, StateStore};
-use serenity::all::{ChannelId, GuildId, UserId};
+use serenity::all::{ChannelId, GuildId, MessageId, UserId};
 use serenity::http::HttpBuilder;
 use songbird::input::{Input, RawAdapter};
 use std::io::Cursor;
@@ -365,4 +365,159 @@ async fn parallel_news_delivery_sends_single_post() {
 
     assert_eq!(r1.unwrap() + r2.unwrap(), 1);
     assert_eq!(posts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn lfg_v2_card_survives_restart_via_state_store() {
+    let tmp = Scratch::create();
+    let path = tmp.0.join("state.json");
+    let store = StateStore::load(&path).await;
+    let interactions = InteractionStore::new();
+    let msg_id = MessageId::new(777_001);
+
+    let mut card = LfgCardState {
+        title: "Bandle City Cup".into(),
+        slots: Default::default(),
+    };
+    InteractionStore::apply_lfg_action(&mut card.slots, "top", UserId::new(10)).unwrap();
+    InteractionStore::apply_lfg_action(&mut card.slots, "mid", UserId::new(20)).unwrap();
+    interactions
+        .save_lfg_card_durable(&store, msg_id, card)
+        .await;
+
+    // Имитируем полный рестарт процесса: новые пустые RAM-структуры + чтение с диска
+    let reloaded_store = StateStore::load(&path).await;
+    let fresh_interactions = InteractionStore::new();
+    let mut restored = fresh_interactions
+        .load_lfg_card_durable(&reloaded_store, msg_id)
+        .await
+        .expect("LFG-карточка должна восстановиться из state.json после рестарта");
+
+    assert_eq!(restored.title, "Bandle City Cup");
+    assert_eq!(restored.slots.get(&ClashRole::Top), Some(&UserId::new(10)));
+    assert_eq!(restored.slots.get(&ClashRole::Mid), Some(&UserId::new(20)));
+
+    InteractionStore::apply_lfg_action(&mut restored.slots, "bot", UserId::new(30)).unwrap();
+    assert_eq!(restored.slots.len(), 3);
+}
+
+#[tokio::test]
+async fn per_game_reset_clears_steam_externalpost_only_for_target_game() {
+    let tmp = Scratch::create();
+    let store = StateStore::load(tmp.0.join("state.json")).await;
+    let guild = GuildId::new(1);
+
+    let cs2_url =
+        "https://steamstore-a.akamaihd.net/news/externalpost/steam_community_announcements/111111";
+    let dl_url =
+        "https://steamstore-a.akamaihd.net/news/externalpost/steam_community_announcements/222222";
+
+    store
+        .mark_game_news_seen(guild, Game::CounterStrike2, cs2_url.into())
+        .await
+        .unwrap();
+    store
+        .mark_game_news_seen(guild, Game::Deadlock, dl_url.into())
+        .await
+        .unwrap();
+
+    store
+        .clear_seen_news_for_game(guild, Game::CounterStrike2, |_| false)
+        .await
+        .unwrap();
+
+    assert!(
+        !store
+            .is_game_news_seen(guild, Game::CounterStrike2, cs2_url)
+            .await
+    );
+    assert!(store.is_game_news_seen(guild, Game::Deadlock, dl_url).await);
+}
+
+#[tokio::test]
+async fn unflushed_clash_event_prevents_duplicate_on_disk_failure() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = mpsc::unbounded_channel();
+    let local_server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut stream = BufReader::new(socket);
+            let mut start = String::new();
+            if stream.read_line(&mut start).await.unwrap() == 0 {
+                continue;
+            }
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = n.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut payload = vec![0; size];
+            stream.read_exact(&mut payload).await.unwrap();
+            let scheduled = start.contains("/scheduled-events ");
+            sent.send(if scheduled { "event" } else { "message" })
+                .unwrap();
+            let (status, body) = if scheduled {
+                (
+                    "200 OK",
+                    r#"{"id":"10","guild_id":"1","channel_id":"2","name":"Cup","scheduled_start_time":"2030-01-01T10:00:00Z","privacy_level":2,"status":1,"entity_type":2}"#,
+                )
+            } else {
+                (
+                    "503 Service Unavailable",
+                    r#"{"code":0,"message":"test outage"}"#,
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let tmp = Scratch::create();
+    let store = StateStore::load(tmp.0.join("state.json")).await;
+    // Ломаем запись state.json, имитируя сбой диска сразу после создания события в Discord
+    std::fs::create_dir(tmp.0.join("state.json.tmp")).unwrap();
+
+    let guild = GuildId::new(1);
+    let settings = GuildSettings {
+        clash_voice_channel: Some(ChannelId::new(2)),
+        lol_channel: Some(ChannelId::new(3)),
+        ..Default::default()
+    };
+    let event = ClashPhaseEvent {
+        phase_id: 99,
+        cup_title: "DiskFailCup".into(),
+        registration_time: Utc::now(),
+        start_time: Utc::now() + Span::hours(1),
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let http = HttpBuilder::new("local-fixture")
+        .ratelimiter_disabled(true)
+        .proxy(endpoint)
+        .build();
+    let publisher = DiscordPublisher::new(&http);
+
+    for _ in 0..2 {
+        let _ = publisher
+            .publish_clash_idempotent(guild, &settings, &store, &event)
+            .await;
+    }
+
+    local_server.abort();
+    let mut sequence = Vec::new();
+    while let Ok(item) = received.try_recv() {
+        sequence.push(item);
+    }
+    assert_eq!(sequence, ["event", "message", "message"]);
 }

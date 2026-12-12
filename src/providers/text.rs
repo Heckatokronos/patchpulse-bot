@@ -276,7 +276,12 @@ mod tests {
         assert_eq!(truncate_with_ellipsis("Привет", 1), "…");
         assert_eq!(truncate_with_ellipsis("Привет", 6), "Привет");
         assert_eq!(truncate_with_ellipsis("Привет мир", 7), "Привет…");
-        assert!(truncate_with_ellipsis(&"а".repeat(300), 256).chars().count() <= 256);
+        assert!(
+            truncate_with_ellipsis(&"а".repeat(300), 256)
+                .chars()
+                .count()
+                <= 256
+        );
     }
 
     #[test]

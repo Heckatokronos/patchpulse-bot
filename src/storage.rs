@@ -1,6 +1,7 @@
 use crate::error::{BotError, Result};
+use crate::models::Game;
 use serde::{Deserialize, Serialize};
-use serenity::all::{ChannelId, GuildId, RoleId, ScheduledEventId, UserId};
+use serenity::all::{ChannelId, GuildId, MessageId, RoleId, ScheduledEventId, UserId};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -15,6 +16,15 @@ use tracing::{error, warn};
 
 const MAX_HISTORY_ITEMS: usize = 150;
 const MAX_CLASH_PHASE_ENTRIES: usize = 64;
+const MAX_PERSISTED_LFG_CARDS: usize = 30;
+
+pub fn game_storage_key(game: Game) -> &'static str {
+    match game {
+        Game::LeagueOfLegends => "lol",
+        Game::Deadlock => "deadlock",
+        Game::CounterStrike2 => "cs2",
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -82,6 +92,15 @@ pub struct ClashPhaseState {
     pub cancelled: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedLfgCard {
+    pub title: String,
+    #[serde(default)]
+    pub slots: HashMap<String, UserId>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuildSettings {
     pub lol_channel: Option<ChannelId>,
@@ -101,6 +120,8 @@ pub struct GuildSettings {
     pub auto_threads: bool,
     #[serde(default)]
     pub seen_news: BoundedHistory<String>,
+    #[serde(default)]
+    pub seen_news_by_game: HashMap<String, BoundedHistory<String>>,
     #[serde(default)]
     pub seen_incidents: BoundedHistory<String>,
     #[serde(default)]
@@ -123,11 +144,24 @@ struct StateData {
     guilds: HashMap<GuildId, GuildSettings>,
     #[serde(default)]
     user_voices: HashMap<UserId, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    lfg_cards: HashMap<MessageId, PersistedLfgCard>,
+}
+
+/// Временные отметки уже доставленных в Discord сообщений/событий,
+/// которые не удалось записать в `state.json` из-за ошибки диска.
+/// Исключают дубли в Discord на следующем цикле, не загрязняя транзакционную модель `StateData`.
+#[derive(Default)]
+struct UnflushedDeliveries {
+    news: HashSet<(GuildId, String)>,
+    clash_events: HashMap<(GuildId, i64), ScheduledEventId>,
+    clash_announced: HashSet<(GuildId, i64)>,
 }
 
 pub struct StateStore {
     path: PathBuf,
     inner: RwLock<StateData>,
+    unflushed: RwLock<UnflushedDeliveries>,
     persist_blocked: AtomicBool,
 }
 
@@ -212,6 +246,7 @@ impl StateStore {
         let store = Self {
             path,
             inner: RwLock::new(data),
+            unflushed: RwLock::new(UnflushedDeliveries::default()),
             persist_blocked: AtomicBool::new(persist_blocked),
         };
 
@@ -254,6 +289,35 @@ impl StateStore {
             .get(&user_id)
             .cloned()
             .unwrap_or_else(|| "ru-RU-DmitryNeural".to_string())
+    }
+
+    pub async fn get_lfg_card(&self, message_id: MessageId) -> Option<PersistedLfgCard> {
+        self.inner.read().await.lfg_cards.get(&message_id).cloned()
+    }
+
+    pub async fn upsert_lfg_card(
+        &self,
+        message_id: MessageId,
+        card: PersistedLfgCard,
+    ) -> Result<()> {
+        self.mutate_and_persist(|data| {
+            data.lfg_cards.insert(message_id, card);
+            if data.lfg_cards.len() > MAX_PERSISTED_LFG_CARDS {
+                let mut by_time: Vec<(MessageId, i64)> = data
+                    .lfg_cards
+                    .iter()
+                    .map(|(&id, c)| (id, c.updated_at))
+                    .collect();
+                by_time.sort_by_key(|&(_, ts)| ts);
+                let to_remove = data.lfg_cards.len() - MAX_PERSISTED_LFG_CARDS;
+                for (old_id, _) in by_time.into_iter().take(to_remove) {
+                    if old_id != message_id {
+                        data.lfg_cards.remove(&old_id);
+                    }
+                }
+            }
+        })
+        .await
     }
 
     pub async fn update_guild_settings<F>(&self, guild_id: GuildId, f: F) -> Result<GuildSettings>
@@ -311,12 +375,50 @@ impl StateStore {
         guild_id: GuildId,
         phase_id: i64,
     ) -> Option<ClashPhaseState> {
-        self.inner
+        let mut state = self
+            .inner
             .read()
             .await
             .guilds
             .get(&guild_id)
-            .and_then(|g| g.clash_phases.get(&phase_id).cloned())
+            .and_then(|g| g.clash_phases.get(&phase_id).cloned());
+
+        let unflushed = self.unflushed.read().await;
+        let pending_ev = unflushed.clash_events.get(&(guild_id, phase_id)).copied();
+        let pending_txt = unflushed.clash_announced.contains(&(guild_id, phase_id));
+
+        if pending_ev.is_some() || pending_txt {
+            let entry = state.get_or_insert_with(ClashPhaseState::default);
+            if entry.event_id.is_none() {
+                entry.event_id = pending_ev;
+            }
+            if pending_txt {
+                entry.text_announced = true;
+            }
+        }
+
+        state
+    }
+
+    pub async fn record_unflushed_clash_event(
+        &self,
+        guild_id: GuildId,
+        phase_id: i64,
+        event_id: ScheduledEventId,
+    ) {
+        self.unflushed
+            .write()
+            .await
+            .clash_events
+            .insert((guild_id, phase_id), event_id);
+    }
+
+    pub async fn record_unflushed_clash_announced(&self, guild_id: GuildId, phase_id: i64) {
+        self.unflushed
+            .write()
+            .await
+            .clash_announced
+            .insert((guild_id, phase_id));
     }
 
     pub async fn update_clash_phase_state<F>(
@@ -328,38 +430,49 @@ impl StateStore {
     where
         F: FnOnce(&mut ClashPhaseState),
     {
-        self.mutate_and_persist(|data| {
-            let guild = data.guilds.entry(guild_id).or_default();
-            let state = guild.clash_phases.entry(phase_id).or_default();
-            f(state);
-            let snapshot = state.clone();
+        let snapshot = self
+            .mutate_and_persist(|data| {
+                let guild = data.guilds.entry(guild_id).or_default();
+                let state = guild.clash_phases.entry(phase_id).or_default();
+                f(state);
+                let snapshot = state.clone();
 
-            if snapshot.text_announced {
-                guild.seen_clash_phases.insert(phase_id);
-            }
-            if snapshot.reminded {
-                guild.reminded_clash_phases.insert(phase_id);
-            }
+                if snapshot.text_announced {
+                    guild.seen_clash_phases.insert(phase_id);
+                }
+                if snapshot.reminded {
+                    guild.reminded_clash_phases.insert(phase_id);
+                }
 
-            // Ограничиваем размер карты clash_phases, удаляя самые старые записи
-            if guild.clash_phases.len() > MAX_CLASH_PHASE_ENTRIES {
-                let mut by_time: Vec<(i64, i64)> = guild
-                    .clash_phases
-                    .iter()
-                    .map(|(&id, st)| (id, st.start_time_unix))
-                    .collect();
-                by_time.sort_by_key(|&(_, ts)| ts);
-                let to_remove = guild.clash_phases.len() - MAX_CLASH_PHASE_ENTRIES;
-                for (old_id, _) in by_time.into_iter().take(to_remove) {
-                    if old_id != phase_id {
-                        guild.clash_phases.remove(&old_id);
+                // Ограничиваем размер карты clash_phases, удаляя самые старые записи
+                if guild.clash_phases.len() > MAX_CLASH_PHASE_ENTRIES {
+                    let mut by_time: Vec<(i64, i64)> = guild
+                        .clash_phases
+                        .iter()
+                        .map(|(&id, st)| (id, st.start_time_unix))
+                        .collect();
+                    by_time.sort_by_key(|&(_, ts)| ts);
+                    let to_remove = guild.clash_phases.len() - MAX_CLASH_PHASE_ENTRIES;
+                    for (old_id, _) in by_time.into_iter().take(to_remove) {
+                        if old_id != phase_id {
+                            guild.clash_phases.remove(&old_id);
+                        }
                     }
                 }
-            }
 
-            snapshot
-        })
-        .await
+                snapshot
+            })
+            .await?;
+
+        let mut unflushed = self.unflushed.write().await;
+        if snapshot.event_id.is_some() {
+            unflushed.clash_events.remove(&(guild_id, phase_id));
+        }
+        if snapshot.text_announced {
+            unflushed.clash_announced.remove(&(guild_id, phase_id));
+        }
+
+        Ok(snapshot)
     }
 
     pub async fn is_clash_seen(&self, guild_id: GuildId, phase_id: i64) -> bool {
@@ -381,7 +494,11 @@ impl StateStore {
         self.mutate_and_persist(|data| {
             let guild = data.guilds.entry(guild_id).or_default();
             guild.seen_clash_phases.insert(phase_id);
-            guild.clash_phases.entry(phase_id).or_default().text_announced = true;
+            guild
+                .clash_phases
+                .entry(phase_id)
+                .or_default()
+                .text_announced = true;
         })
         .await
     }
@@ -394,9 +511,7 @@ impl StateStore {
             .get(&guild_id)
             .map(|g| {
                 g.reminded_clash_phases.contains(&phase_id)
-                    || g.clash_phases
-                        .get(&phase_id)
-                        .is_some_and(|st| st.reminded)
+                    || g.clash_phases.get(&phase_id).is_some_and(|st| st.reminded)
             })
             .unwrap_or(false)
     }
@@ -416,7 +531,35 @@ impl StateStore {
             .await
             .guilds
             .get(&guild_id)
-            .map(|g| g.seen_news.contains(url))
+            .map(|g| {
+                g.seen_news.contains(url)
+                    || g.seen_news_by_game.values().any(|hist| hist.contains(url))
+            })
+            .unwrap_or(false)
+    }
+
+    pub async fn is_game_news_seen(&self, guild_id: GuildId, game: Game, url: &str) -> bool {
+        if self
+            .unflushed
+            .read()
+            .await
+            .news
+            .contains(&(guild_id, url.to_string()))
+        {
+            return true;
+        }
+        let key = game_storage_key(game);
+        self.inner
+            .read()
+            .await
+            .guilds
+            .get(&guild_id)
+            .map(|g| {
+                g.seen_news_by_game
+                    .get(key)
+                    .is_some_and(|hist| hist.contains(url))
+                    || g.seen_news.contains(url)
+            })
             .unwrap_or(false)
     }
 
@@ -431,32 +574,87 @@ impl StateStore {
         .await
     }
 
+    pub async fn mark_game_news_seen(
+        &self,
+        guild_id: GuildId,
+        game: Game,
+        url: String,
+    ) -> Result<()> {
+        let key = game_storage_key(game).to_string();
+        let url_copy = url.clone();
+        self.mutate_and_persist(|data| {
+            let guild = data.guilds.entry(guild_id).or_default();
+            guild.seen_news_by_game.entry(key).or_default().insert(url);
+        })
+        .await?;
+        self.unflushed
+            .write()
+            .await
+            .news
+            .remove(&(guild_id, url_copy));
+        Ok(())
+    }
+
+    pub async fn record_unflushed_news(&self, guild_id: GuildId, url: String) {
+        self.unflushed.write().await.news.insert((guild_id, url));
+    }
+
     pub async fn clear_seen_news(&self, guild_id: GuildId) -> Result<()> {
         self.mutate_and_persist(|data| {
             if let Some(entry) = data.guilds.get_mut(&guild_id) {
                 entry.seen_news.clear();
+                entry.seen_news_by_game.clear();
+            }
+        })
+        .await?;
+        self.unflushed
+            .write()
+            .await
+            .news
+            .retain(|(gid, _)| *gid != guild_id);
+        Ok(())
+    }
+
+    pub async fn clear_seen_news_for_game<F>(
+        &self,
+        guild_id: GuildId,
+        game: Game,
+        mut legacy_matcher: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let key = game_storage_key(game);
+        self.mutate_and_persist(|data| {
+            if let Some(entry) = data.guilds.get_mut(&guild_id) {
+                entry.seen_news_by_game.remove(key);
+                entry.seen_news.retain(|url| !legacy_matcher(url));
             }
         })
         .await
     }
 
-    pub async fn clear_seen_news_matching<F>(&self, guild_id: GuildId, mut should_clear: F) -> Result<()>
+    pub async fn clear_seen_news_matching<F>(
+        &self,
+        guild_id: GuildId,
+        mut should_clear: F,
+    ) -> Result<()>
     where
         F: FnMut(&str) -> bool,
     {
         self.mutate_and_persist(|data| {
             if let Some(entry) = data.guilds.get_mut(&guild_id) {
                 entry.seen_news.retain(|url| !should_clear(url));
+                for hist in entry.seen_news_by_game.values_mut() {
+                    hist.retain(|url| !should_clear(url));
+                }
             }
         })
         .await
     }
 
     pub async fn file_size_bytes(&self) -> u64 {
-        fs::metadata(&self.path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0)
+        fs::metadata(&self.path).await.map(|m| m.len()).unwrap_or(0)
     }
 
     async fn persist(&self, data: &StateData) -> Result<()> {

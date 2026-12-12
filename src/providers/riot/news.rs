@@ -36,7 +36,10 @@ impl RiotClient {
                 }
                 cache.insert(
                     article.url.clone(),
-                    (article.description.clone(), article.full_description.clone()),
+                    (
+                        article.description.clone(),
+                        article.full_description.clone(),
+                    ),
                 );
             }
         }

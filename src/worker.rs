@@ -62,38 +62,51 @@ pub async fn run_background_poller(
 
         info!("PatchPulse: запуск плановой проверки LoL, Deadlock и CS2");
 
-        let (lol_err, dl_err, cs2_err) = tokio::join!(
-            poll_lol(
-                &publisher,
-                &cfg,
-                &riot,
-                &store,
-                &interactions,
-                &delivery_gate,
-                &metrics,
-                &guilds,
-            ),
-            poll_deadlock(
-                &publisher,
-                &cfg,
-                &deadlock,
-                &store,
-                &interactions,
-                &delivery_gate,
-                &metrics,
-                &guilds,
-            ),
-            poll_cs2(
-                &publisher,
-                &cfg,
-                &cs2,
-                &store,
-                &interactions,
-                &delivery_gate,
-                &metrics,
-                &guilds,
-            ),
-        );
+        let poll_fut = async {
+            tokio::join!(
+                poll_lol(
+                    &publisher,
+                    &cfg,
+                    &riot,
+                    &store,
+                    &interactions,
+                    &delivery_gate,
+                    &metrics,
+                    &guilds,
+                ),
+                poll_deadlock(
+                    &publisher,
+                    &cfg,
+                    &deadlock,
+                    &store,
+                    &interactions,
+                    &delivery_gate,
+                    &metrics,
+                    &guilds,
+                ),
+                poll_cs2(
+                    &publisher,
+                    &cfg,
+                    &cs2,
+                    &store,
+                    &interactions,
+                    &delivery_gate,
+                    &metrics,
+                    &guilds,
+                ),
+            )
+        };
+
+        let (lol_err, dl_err, cs2_err) = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!("PatchPulse: фоновый поллер прерван сигналом остановки.");
+                    break;
+                }
+                continue;
+            }
+            res = poll_fut => res,
+        };
 
         metrics.record_poll_success();
         if lol_err || dl_err || cs2_err {
@@ -172,7 +185,11 @@ async fn poll_lol(
                 p.clash_status = next_clash.map(|entry| {
                     let diff = entry.event.start_time - now;
                     if diff.num_days() > 0 {
-                        format!("🏆 Clash через {}д {}ч", diff.num_days(), diff.num_hours() % 24)
+                        format!(
+                            "🏆 Clash через {}д {}ч",
+                            diff.num_days(),
+                            diff.num_hours() % 24
+                        )
                     } else if diff.num_hours() > 0 {
                         format!(
                             "🏆 Clash через {}ч {}м",
@@ -246,7 +263,11 @@ async fn poll_lol(
     if any_riot_unauthorized && !metrics.riot_alert_sent.load(Ordering::Relaxed) {
         let mut delivered = false;
         for &guild_id in guilds.keys() {
-            if let Some(ch) = store.guild_settings(guild_id).await.and_then(|s| s.lol_channel) {
+            if let Some(ch) = store
+                .guild_settings(guild_id)
+                .await
+                .and_then(|s| s.lol_channel)
+            {
                 if publisher.publish_riot_key_alert(ch).await.is_ok() {
                     delivered = true;
                 }
@@ -326,7 +347,10 @@ async fn poll_deadlock(
     metrics: &BotMetrics,
     guilds: &HashMap<GuildId, GuildSettings>,
 ) -> bool {
-    match deadlock.fetch_latest_news_detailed(cfg.news_fetch_limit).await {
+    match deadlock
+        .fetch_latest_news_detailed(cfg.news_fetch_limit)
+        .await
+    {
         Ok(report) => {
             metrics.record_deadlock_sources(report.rss_ok, report.steam_ok);
             let articles = report.articles;

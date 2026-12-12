@@ -32,8 +32,9 @@ FALLBACK_VOICE = {
     "en-US-JennyNeural": "en-US-ChristopherNeural",
 }
 
-FIRST_CHUNK_TIMEOUT_SECS = 10.0
+FIRST_CHUNK_TIMEOUT_SECS = 6.0
 CHUNK_IDLE_TIMEOUT_SECS = 10.0
+MAX_REQUEST_BODY_BYTES = 64 * 1024
 
 
 def _run_loop():
@@ -230,6 +231,9 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > MAX_REQUEST_BODY_BYTES:
+                self.send_error(400, "Invalid Content-Length")
+                return
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             raw_text = payload.get("text", "").strip()
             voice = payload.get("voice", "ru-RU-DmitryNeural")

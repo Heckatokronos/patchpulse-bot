@@ -1,7 +1,7 @@
 use crate::config::APP_VERSION;
 use crate::discord::components_v2::{
-    action_row, button_action, button_link, container, reply_v2_deferred, section, separator,
-    text_display, V2ButtonStyle,
+    button_action, button_link, container, reply_v2_deferred, section, separator, text_display,
+    V2ButtonStyle,
 };
 use crate::discord::interactions::{REFRESH_HEALTH_ID, REFRESH_STATUS_ID};
 use crate::discord::Context;
@@ -16,9 +16,7 @@ use std::sync::atomic::Ordering;
 
 pub fn build_status_v2_components(alerts: &[StatusAlert], platform: &str) -> Vec<Value> {
     let now_unix = Utc::now().timestamp();
-    let status_url = format!(
-        "https://status.riotgames.com/lol?region={platform}&locale=ru_RU"
-    );
+    let status_url = format!("https://status.riotgames.com/lol?region={platform}&locale=ru_RU");
 
     if alerts.is_empty() {
         return vec![container(
@@ -84,12 +82,10 @@ pub fn build_status_v2_components(alerts: &[StatusAlert], platform: &str) -> Vec
             separator(true, 1),
             text_display(body),
             separator(true, 1),
-            action_row(vec![button_action(
-                REFRESH_STATUS_ID,
-                "🔄 Обновить",
-                V2ButtonStyle::Secondary,
-            )]),
-            text_display(format!("-# Обновлено <t:{now_unix}:R>")),
+            section(
+                vec![text_display(format!("-# Обновлено <t:{now_unix}:R>"))],
+                button_action(REFRESH_STATUS_ID, "🔄 Обновить", V2ButtonStyle::Secondary),
+            ),
         ],
     )]
 }
@@ -188,19 +184,11 @@ pub async fn status(ctx: Context<'_>) -> Result<(), BotError> {
 }
 
 /// Диагностика состояния бота, аптайма и API (только для администраторов)
-#[poise::command(
-    slash_command,
-    guild_only,
-    required_permissions = "ADMINISTRATOR"
-)]
+#[poise::command(slash_command, guild_only, required_permissions = "ADMINISTRATOR")]
 pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
-    let components = build_health_v2_components(
-        &ctx.data().metrics,
-        &ctx.data().store,
-        &ctx.data().riot,
-    )
-    .await;
+    let components =
+        build_health_v2_components(&ctx.data().metrics, &ctx.data().store, &ctx.data().riot).await;
     reply_v2_deferred(ctx, components, true).await?;
     Ok(())
 }

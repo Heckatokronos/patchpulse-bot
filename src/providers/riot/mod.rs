@@ -10,9 +10,11 @@ use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio::time::sleep;
+
+type ChampionNameCache = Option<(Instant, HashMap<i32, String>)>;
 
 #[derive(Clone)]
 pub struct RiotClient {
@@ -21,7 +23,7 @@ pub struct RiotClient {
     pub(crate) platform: String,
     pub(crate) news_locale: String,
     pub(crate) article_cache: Arc<RwLock<HashMap<String, (String, String)>>>,
-    pub(crate) champion_names: Arc<RwLock<HashMap<i32, String>>>,
+    pub(crate) champion_names: Arc<RwLock<ChampionNameCache>>,
 }
 
 impl RiotClient {
@@ -38,13 +40,26 @@ impl RiotClient {
             platform: platform.trim().to_lowercase(),
             news_locale: news_locale.trim().to_string(),
             article_cache: Arc::new(RwLock::new(HashMap::new())),
-            champion_names: Arc::new(RwLock::new(HashMap::new())),
+            champion_names: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub(crate) fn ddragon_locale(&self) -> &'static str {
+        match self.news_locale.to_lowercase().as_str() {
+            "ru-ru" => "ru_RU",
+            "en-us" => "en_US",
+            "en-gb" => "en_GB",
+            "ko-kr" => "ko_KR",
+            _ => "en_US",
         }
     }
 
     pub async fn fetch_live_patch_version(&self) -> Result<String> {
         let raw = self
-            .get_text_with_retry("https://ddragon.leagueoflegends.com/api/versions.json", false)
+            .get_text_with_retry(
+                "https://ddragon.leagueoflegends.com/api/versions.json",
+                false,
+            )
             .await?;
         let versions: Vec<String> = serde_json::from_str(&raw)?;
         let latest = versions
@@ -59,7 +74,11 @@ impl RiotClient {
         }
     }
 
-    pub(crate) async fn get_text_with_retry(&self, url: &str, with_api_key: bool) -> Result<String> {
+    pub(crate) async fn get_text_with_retry(
+        &self,
+        url: &str,
+        with_api_key: bool,
+    ) -> Result<String> {
         let mut last_err = None;
 
         for attempt in 0..HTTP_MAX_RETRIES {
@@ -120,4 +139,3 @@ impl RiotClient {
         })
     }
 }
-

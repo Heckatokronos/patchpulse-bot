@@ -42,10 +42,8 @@ impl DeadlockClient {
     }
 
     pub async fn fetch_latest_news_detailed(&self, limit: usize) -> Result<DeadlockFetchReport> {
-        let (forum_res, steam_res) = tokio::join!(
-            self.fetch_forum_rss(limit),
-            self.fetch_steam_news(limit),
-        );
+        let (forum_res, steam_res) =
+            tokio::join!(self.fetch_forum_rss(limit), self.fetch_steam_news(limit),);
 
         let mut dated_articles: Vec<(i64, NewsArticle)> = Vec::new();
         let mut forum_err = None;
@@ -135,7 +133,11 @@ fn parse_forum_rss(xml: &str, limit: usize) -> Result<Vec<(i64, NewsArticle)>> {
         .map_err(|e| BotError::Parse(format!("Ошибка парсинга RSS Deadlock: {e}")))?;
 
     let mut out = Vec::new();
-    for node in doc.descendants().filter(|n| n.has_tag_name("item")).take(limit) {
+    for node in doc
+        .descendants()
+        .filter(|n| n.has_tag_name("item"))
+        .take(limit)
+    {
         let title = child_text(node, "title").unwrap_or_default();
         let url = child_text(node, "link").unwrap_or_default();
         let raw_desc = child_text(node, "description").unwrap_or_default();

@@ -12,11 +12,7 @@ pub enum LolFilterChoice {
 }
 
 /// Настроить каналы, роли для пинга, TTS-доступ, ветки и фильтры новостей
-#[poise::command(
-    slash_command,
-    guild_only,
-    required_permissions = "ADMINISTRATOR"
-)]
+#[poise::command(slash_command, guild_only, required_permissions = "ADMINISTRATOR")]
 #[allow(clippy::too_many_arguments)]
 pub async fn setup(
     ctx: Context<'_>,
@@ -46,8 +42,9 @@ pub async fn setup(
 
     #[description = "Создавать ветки обсуждения под патчноутами"] auto_threads: Option<bool>,
 
-    #[description = "Сбросить невыбранные каналы и роли (по умолчанию: нет)"]
-    clear_unset: Option<bool>,
+    #[description = "Сбросить невыбранные каналы и роли (по умолчанию: нет)"] clear_unset: Option<
+        bool,
+    >,
 ) -> Result<(), BotError> {
     let guild_id = ctx.guild_id().expect("Команда только для сервера");
     let reset_missing = clear_unset.unwrap_or(false);
@@ -132,11 +129,14 @@ pub async fn setup(
         fmt_role(settings.patch_role, "*без пинга*"),
         fmt_role(settings.clash_role, "*без пинга*"),
         fmt_role(settings.tts_role, "*все участники*"),
-        if settings.auto_threads { "вкл" } else { "выкл" },
+        if settings.auto_threads {
+            "вкл"
+        } else {
+            "выкл"
+        },
         filter_label,
     ))
     .await?;
 
     Ok(())
 }
-
