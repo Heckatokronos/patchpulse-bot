@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio::time::interval;
 use tracing::{info, warn};
 
@@ -24,6 +24,7 @@ const TTS_RETRY_DELAY_MS: u64 = 150;
 const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 const WARMUP_INTERVAL_SECS: u64 = 45;
 const STREAM_BUFFER_BYTES: usize = 32 * 1024;
+const MAX_STREAM_AUDIO_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RAM_CACHE_ITEMS: usize = 150;
 const SAME_SPEAKER_COOLDOWN_SECS: u64 = 20;
 
@@ -35,6 +36,11 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Очищает встроенную очередь Songbird и останавливает текущее воспроизведение.
+pub fn clear_call_queue(call: &mut songbird::Call) {
+    call.queue().stop();
 }
 
 #[derive(Default)]
@@ -65,6 +71,8 @@ impl AudioRamCache {
 pub struct VoiceTracker {
     last_activity: Mutex<HashMap<GuildId, Instant>>,
     last_speaker: Mutex<HashMap<GuildId, (UserId, Instant)>>,
+    guild_locks: RwLock<HashMap<GuildId, Arc<Mutex<()>>>>,
+    generations: RwLock<HashMap<GuildId, watch::Sender<u64>>>,
     audio_cache: RwLock<AudioRamCache>,
     http: Client,
 }
@@ -86,9 +94,59 @@ impl VoiceTracker {
         Self {
             last_activity: Mutex::new(HashMap::new()),
             last_speaker: Mutex::new(HashMap::new()),
+            guild_locks: RwLock::new(HashMap::new()),
+            generations: RwLock::new(HashMap::new()),
             audio_cache: RwLock::new(AudioRamCache::default()),
             http,
         }
+    }
+
+    pub async fn guild_lock(&self, guild_id: GuildId) -> Arc<Mutex<()>> {
+        if let Some(lock) = self.guild_locks.read().await.get(&guild_id).cloned() {
+            return lock;
+        }
+        let mut guard = self.guild_locks.write().await;
+        guard
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn generation_channel(&self, guild_id: GuildId) -> (u64, watch::Receiver<u64>) {
+        if let Some(tx) = self.generations.read().await.get(&guild_id) {
+            let rx = tx.subscribe();
+            let current = *rx.borrow();
+            return (current, rx);
+        }
+        let mut guard = self.generations.write().await;
+        let tx = guard
+            .entry(guild_id)
+            .or_insert_with(|| watch::channel(0u64).0);
+        let rx = tx.subscribe();
+        let current = *rx.borrow();
+        (current, rx)
+    }
+
+    /// Инкрементирует поколение голосовых задач сервера, отменяя незавершённые синтезы.
+    pub async fn bump_generation(&self, guild_id: GuildId) -> u64 {
+        if let Some(tx) = self.generations.read().await.get(&guild_id) {
+            let mut next = 0;
+            tx.send_modify(|g| {
+                *g = g.wrapping_add(1);
+                next = *g;
+            });
+            return next;
+        }
+        let mut guard = self.generations.write().await;
+        let tx = guard
+            .entry(guild_id)
+            .or_insert_with(|| watch::channel(0u64).0);
+        let mut next = 0;
+        tx.send_modify(|g| {
+            *g = g.wrapping_add(1);
+            next = *g;
+        });
+        next
     }
 
     pub async fn touch(&self, guild_id: GuildId) {
@@ -102,19 +160,25 @@ impl VoiceTracker {
         !self.last_activity.lock().await.is_empty()
     }
 
+    pub async fn is_guild_expired(&self, guild_id: GuildId, timeout: Duration) -> bool {
+        let now = Instant::now();
+        self.last_activity
+            .lock()
+            .await
+            .get(&guild_id)
+            .is_some_and(|&last| now.duration_since(last) >= timeout)
+    }
+
     pub async fn should_announce_speaker(&self, guild_id: GuildId, user_id: UserId) -> bool {
         let now = Instant::now();
         let mut guard = self.last_speaker.lock().await;
-        let should = match guard.get(&guild_id) {
+        let should = !matches!(
+            guard.get(&guild_id),
             Some(&(prev_user, prev_at))
                 if prev_user == user_id
                     && now.duration_since(prev_at)
-                        < Duration::from_secs(SAME_SPEAKER_COOLDOWN_SECS) =>
-            {
-                false
-            }
-            _ => true,
-        };
+                        < Duration::from_secs(SAME_SPEAKER_COOLDOWN_SECS)
+        );
         guard.insert(guild_id, (user_id, now));
         should
     }
@@ -209,11 +273,41 @@ pub async fn run_idle_watcher(
                 };
 
                 for guild_id in expired {
-                    if manager.get(guild_id).is_some() {
-                        let _ = manager.remove(guild_id).await;
-                        info!("Автовыход из голосового канала на сервере {guild_id}: нет команд более {} сек.", idle_timeout_secs);
+                    let guild_lock = tracker.guild_lock(guild_id).await;
+                    let _guard = guild_lock.lock().await;
+
+                    // Перепроверяем таймаут уже под блокировкой - за время ожидания могла прийти фраза
+                    if !tracker.is_guild_expired(guild_id, timeout).await {
+                        continue;
                     }
-                    tracker.remove(guild_id).await;
+
+                    if let Some(call_lock) = manager.get(guild_id) {
+                        let is_playing = {
+                            let call = call_lock.lock().await;
+                            !call.queue().is_empty()
+                        };
+                        if is_playing {
+                            // Не прерываем активное воспроизведение очереди
+                            tracker.touch(guild_id).await;
+                            continue;
+                        }
+
+                        tracker.bump_generation(guild_id).await;
+                        match manager.remove(guild_id).await {
+                            Ok(()) => {
+                                tracker.remove(guild_id).await;
+                                info!(
+                                    "Автовыход из голосового канала на сервере {guild_id}: нет команд более {} сек.",
+                                    idle_timeout_secs
+                                );
+                            }
+                            Err(e) => {
+                                warn!("Не удалось выполнить автовыход из войса на сервере {guild_id}: {e}");
+                            }
+                        }
+                    } else {
+                        tracker.remove(guild_id).await;
+                    }
                 }
             }
         }
@@ -242,16 +336,59 @@ pub async fn leave_if_channel_empty(ctx: &Context, tracker: &VoiceTracker, guild
             tracker.remove(guild_id).await;
         }
         Some((true, false)) => {
+            let guild_lock = tracker.guild_lock(guild_id).await;
+            let _guard = guild_lock.lock().await;
             if let Some(manager) = songbird::get(ctx).await {
                 if manager.get(guild_id).is_some() {
-                    let _ = manager.remove(guild_id).await;
-                    info!("Автовыход из голосового канала на сервере {guild_id}: все участники вышли.");
+                    tracker.bump_generation(guild_id).await;
+                    match manager.remove(guild_id).await {
+                        Ok(()) => {
+                            tracker.remove(guild_id).await;
+                            info!("Автовыход из голосового канала на сервере {guild_id}: все участники вышли.");
+                        }
+                        Err(e) => {
+                            warn!("Не удалось выйти из пустого войса на сервере {guild_id}: {e}");
+                        }
+                    }
+                } else {
+                    tracker.remove(guild_id).await;
                 }
             }
-            tracker.remove(guild_id).await;
         }
         _ => {}
     }
+}
+
+pub async fn leave_voice_channel(
+    ctx: &Context,
+    tracker: &VoiceTracker,
+    guild_id: GuildId,
+) -> Result<bool> {
+    tracker.bump_generation(guild_id).await;
+    let guild_lock = tracker.guild_lock(guild_id).await;
+    let _guard = guild_lock.lock().await;
+
+    let Some(manager) = songbird::get(ctx).await else {
+        return Err(BotError::Voice(
+            "Голосовой менеджер Songbird не инициализирован.".into(),
+        ));
+    };
+
+    if let Some(call_lock) = manager.get(guild_id) {
+        {
+            let mut call = call_lock.lock().await;
+            clear_call_queue(&mut call);
+        }
+        manager
+            .remove(guild_id)
+            .await
+            .map_err(|e| BotError::Voice(format!("Не удалось выйти из голосового канала: {e}")))?;
+        tracker.remove(guild_id).await;
+        return Ok(true);
+    }
+
+    tracker.remove(guild_id).await;
+    Ok(false)
 }
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
@@ -286,17 +423,53 @@ impl TtsVoice {
     }
 }
 
-pub fn find_user_voice_channel(ctx: &Context, user_id: UserId) -> Option<(GuildId, ChannelId)> {
+pub fn find_user_voice_channel_in_guild(
+    ctx: &Context,
+    guild_id: GuildId,
+    user_id: UserId,
+) -> Option<ChannelId> {
+    ctx.cache
+        .guild(guild_id)
+        .and_then(|guild| guild.voice_states.get(&user_id).and_then(|vs| vs.channel_id))
+}
+
+pub fn find_user_voice_channels(ctx: &Context, user_id: UserId) -> Vec<(GuildId, ChannelId)> {
+    let mut matches = Vec::new();
     for guild_id in ctx.cache.guilds() {
-        if let Some(guild) = ctx.cache.guild(guild_id) {
-            if let Some(vs) = guild.voice_states.get(&user_id) {
-                if let Some(channel_id) = vs.channel_id {
-                    return Some((guild_id, channel_id));
-                }
-            }
+        if let Some(channel_id) = find_user_voice_channel_in_guild(ctx, guild_id, user_id) {
+            matches.push((guild_id, channel_id));
         }
     }
-    None
+    matches
+}
+
+pub fn resolve_target_voice_channel(
+    ctx: &Context,
+    target_guild: Option<GuildId>,
+    user_id: UserId,
+) -> Result<(GuildId, ChannelId)> {
+    if let Some(guild_id) = target_guild {
+        let channel_id = find_user_voice_channel_in_guild(ctx, guild_id, user_id).ok_or_else(
+            || {
+                BotError::Voice(
+                    "Ты сейчас не находишься ни в одном голосовом канале на этом сервере.".into(),
+                )
+            },
+        )?;
+        return Ok((guild_id, channel_id));
+    }
+
+    let matches = find_user_voice_channels(ctx, user_id);
+    match matches.as_slice() {
+        [] => Err(BotError::Voice(
+            "Ты сейчас не находишься ни в одном голосовом канале на сервере.".into(),
+        )),
+        [single] => Ok(*single),
+        _ => Err(BotError::Voice(
+            "Ты подключён к голосовым каналам сразу на нескольких серверах - используй команду `/say` на нужном сервере."
+                .into(),
+        )),
+    }
 }
 
 async fn check_user_tts_permission(
@@ -378,7 +551,8 @@ fn normalize_tts_text(raw: &str) -> String {
     let words: Vec<String> = out
         .split_whitespace()
         .map(|w| {
-            let clean_w = w.replace(['"', '«', '»'], ""); let trimmed = clean_w.trim_start_matches(['(', '[', '\'']);
+            let clean_w = w.replace(['"', '«', '»'], "");
+            let trimmed = clean_w.trim_start_matches(['(', '[', '\'']);
             if trimmed.starts_with("http://")
                 || trimmed.starts_with("https://")
                 || trimmed.starts_with("www.")
@@ -531,67 +705,102 @@ async fn build_audio_input(
             }
         }
 
-        let req_timeout = if attempt == 0 {
+        // Отделяем сетевой таймаут заголовков/чанка от времени ожидания трека в очереди Songbird
+        let chunk_idle_timeout = if attempt == 0 {
             Duration::from_millis(dynamic_ms)
         } else {
             Duration::from_secs(cfg.tts_timeout_secs.max(15))
         };
 
-        let send_res = tracker
+        let send_fut = tracker
             .http
             .post(&cfg.tts_daemon_url)
-            .timeout(req_timeout)
             .json(&TtsRequest {
                 text: &attempt_text,
                 voice: attempt_voice,
                 rate: &cfg.tts_rate,
             })
-            .send()
-            .await;
+            .send();
+
+        let send_res = match tokio::time::timeout(chunk_idle_timeout, send_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
+                    attempt_voice = fallback_voice;
+                    if !attempt_text.ends_with(['.', '!', '?']) {
+                        attempt_text.push('.');
+                    }
+                    continue;
+                }
+                return Err(BotError::Voice(
+                    "Таймаут ожидания ответа от edge-tts-daemon.".into(),
+                ));
+            }
+        };
 
         match send_res {
             Ok(mut resp) if resp.status().is_success() => {
-                let first_chunk = match resp.chunk().await {
-                    Ok(Some(c)) if !c.is_empty() => c,
-                    Ok(_) => {
-                        if attempt == 0 {
-                            tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-                            attempt_voice = fallback_voice;
-                            continue;
+                let first_chunk =
+                    match tokio::time::timeout(chunk_idle_timeout, resp.chunk()).await {
+                        Ok(Ok(Some(c))) if !c.is_empty() => c,
+                        Ok(Ok(_)) => {
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
+                                attempt_voice = fallback_voice;
+                                continue;
+                            }
+                            return Err(BotError::Voice("Пустой аудиопоток от edge-tts.".into()));
                         }
-                        return Err(BotError::Voice("Пустой аудиопоток от edge-tts.".into()));
-                    }
-                    Err(e) => {
-                        if attempt == 0 {
-                            tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-                            attempt_voice = fallback_voice;
-                            continue;
+                        Ok(Err(e)) => {
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
+                                attempt_voice = fallback_voice;
+                                continue;
+                            }
+                            return Err(BotError::Voice(format!("Ошибка чтения потока TTS: {e}")));
                         }
-                        return Err(BotError::Voice(format!("Ошибка чтения потока TTS: {e}")));
-                    }
-                };
+                        Err(_) => {
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
+                                attempt_voice = fallback_voice;
+                                continue;
+                            }
+                            return Err(BotError::Voice(
+                                "Таймаут получения первого фрагмента TTS.".into(),
+                            ));
+                        }
+                    };
 
-                let (mut writer, reader) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+                // Развязываем чтение HTTP от backpressure duplex: продюсер сразу вычитывает ответ
+                // демона в RAM-буфер (с лимитом MAX_STREAM_AUDIO_BYTES), поэтому ожидание в очереди
+                // Songbird не приводит к сетевому таймауту и потере хвоста фразы.
+                let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Bytes>();
+                let _ = chunk_tx.send(first_chunk.clone());
+
                 let tracker_clone = Arc::clone(&tracker);
-
                 tokio::spawn(async move {
                     let mut full_buf = BytesMut::with_capacity(32 * 1024);
                     full_buf.extend_from_slice(&first_chunk);
-                    if writer.write_all(&first_chunk).await.is_err() {
-                        return;
-                    }
+                    let mut total_bytes = first_chunk.len();
 
                     loop {
-                        match resp.chunk().await {
-                            Ok(Some(chunk)) => {
+                        match tokio::time::timeout(chunk_idle_timeout, resp.chunk()).await {
+                            Ok(Ok(Some(chunk))) => {
+                                total_bytes = total_bytes.saturating_add(chunk.len());
+                                if total_bytes > MAX_STREAM_AUDIO_BYTES {
+                                    warn!(
+                                        "Аудиопоток TTS превысил лимит {} байт и был остановлен",
+                                        MAX_STREAM_AUDIO_BYTES
+                                    );
+                                    break;
+                                }
                                 full_buf.extend_from_slice(&chunk);
-                                if writer.write_all(&chunk).await.is_err() {
+                                if chunk_tx.send(chunk).is_err() {
                                     return;
                                 }
                             }
-                            Ok(None) => {
-                                let _ = writer.flush().await;
-                                let _ = writer.shutdown().await;
+                            Ok(Ok(None)) => {
                                 if !full_buf.is_empty() {
                                     tracker_clone
                                         .audio_cache
@@ -601,13 +810,27 @@ async fn build_audio_input(
                                 }
                                 break;
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 warn!("Поток TTS прервался во время передачи: {e}");
-                                let _ = writer.shutdown().await;
+                                break;
+                            }
+                            Err(_) => {
+                                warn!("Таймаут чтения очередного чанка от edge-tts-daemon");
                                 break;
                             }
                         }
                     }
+                });
+
+                let (mut writer, reader) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+                tokio::spawn(async move {
+                    while let Some(chunk) = chunk_rx.recv().await {
+                        if writer.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = writer.flush().await;
+                    let _ = writer.shutdown().await;
                 });
 
                 let source = AsyncReadOnlySource::new(reader);
@@ -621,7 +844,8 @@ async fn build_audio_input(
             Ok(resp) => {
                 let err = resp.text().await.unwrap_or_default();
                 if attempt == 0
-                    && (err.trim().is_empty() || err.contains("NoAudioReceived")
+                    && (err.trim().is_empty()
+                        || err.contains("NoAudioReceived")
                         || err.contains("close code 1006")
                         || err.contains("closed the connection")
                         || err.to_lowercase().contains("timed out"))
@@ -670,11 +894,13 @@ async fn build_audio_input(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn speak_text_for_user(
     ctx: &Context,
     cfg: &Config,
     store: &StateStore,
     tracker: &Arc<VoiceTracker>,
+    target_guild: Option<GuildId>,
     user_id: UserId,
     raw_text: &str,
     announce_author: bool,
@@ -691,11 +917,37 @@ pub async fn speak_text_for_user(
         )));
     }
 
-    let (guild_id, channel_id) = find_user_voice_channel(ctx, user_id).ok_or_else(|| {
-        BotError::Voice("Ты сейчас не находишься ни в одном голосовом канале на сервере.".into())
-    })?;
-
+    let (guild_id, channel_id) = resolve_target_voice_channel(ctx, target_guild, user_id)?;
     check_user_tts_permission(ctx, store, guild_id, user_id).await?;
+
+    // Сериализуем запросы в рамках сервера, чтобы сохранить порядок реплик и не перехватывать чужой канал
+    let guild_lock = tracker.guild_lock(guild_id).await;
+    let _guild_guard = guild_lock.lock().await;
+
+    let (my_gen, mut gen_rx) = tracker.generation_channel(guild_id).await;
+
+    let manager = songbird::get(ctx)
+        .await
+        .ok_or_else(|| BotError::Voice("Голосовой менеджер Songbird не инициализирован.".into()))?;
+
+    // Не переносим бота в другой голосовой канал, пока в текущем канале идёт озвучка
+    let bot_id = ctx.cache.current_user().id;
+    let bot_channel = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|g| g.voice_states.get(&bot_id).and_then(|vs| vs.channel_id));
+    if let Some(current_ch) = bot_channel {
+        if current_ch != channel_id {
+            if let Some(existing_call) = manager.get(guild_id) {
+                let busy = !existing_call.lock().await.queue().is_empty();
+                if busy {
+                    return Err(BotError::Voice(format!(
+                        "Бот сейчас озвучивает в другом голосовом канале (<#{current_ch}>). Дождись окончания или останови озвучку."
+                    )));
+                }
+            }
+        }
+    }
 
     let configured_voice = store.get_user_voice(user_id).await;
     let voice_id = resolve_effective_voice(&configured_voice, text);
@@ -708,23 +960,47 @@ pub async fn speak_text_for_user(
             text.to_string()
         };
 
-    let manager = songbird::get(ctx)
-        .await
-        .ok_or_else(|| BotError::Voice("Голосовой менеджер Songbird не инициализирован.".into()))?;
-
-    let (join_res, audio_res) = tokio::join!(
-        manager.join(guild_id, channel_id),
-        build_audio_input(cfg, Arc::clone(tracker), &voice_id, &spoken_text),
-    );
+    // Если во время синтеза придут /stop или /leave (поменяется поколение), немедленно отменяем задачу
+    let (join_res, audio_res) = tokio::select! {
+        _ = gen_rx.changed() => {
+            return Err(BotError::Voice("Озвучка была отменена командой остановки.".into()));
+        }
+        joined = async {
+            tokio::join!(
+                manager.join(guild_id, channel_id),
+                build_audio_input(cfg, Arc::clone(tracker), &voice_id, &spoken_text),
+            )
+        } => joined,
+    };
 
     let call_lock = join_res
         .map_err(|e| BotError::Voice(format!("Не удалось зайти в голосовой канал: {e}")))?;
     // Фиксируем активность сразу после входа, чтобы idle_watcher вывел бота даже при ошибке синтеза
     tracker.touch(guild_id).await;
+
+    if *gen_rx.borrow() != my_gen {
+        return Err(BotError::Voice(
+            "Озвучка была отменена командой остановки.".into(),
+        ));
+    }
+
     let audio_input = audio_res?;
+
+    if *gen_rx.borrow() != my_gen {
+        return Err(BotError::Voice(
+            "Озвучка была отменена командой остановки.".into(),
+        ));
+    }
 
     {
         let mut call = call_lock.lock().await;
+        if let Some(actual_ch) = call.current_channel() {
+            if actual_ch.0.get() != channel_id.get() {
+                return Err(BotError::Voice(
+                    "Голосовой канал бота изменился во время подготовки озвучки.".into(),
+                ));
+            }
+        }
         call.enqueue_input(audio_input).await;
     }
 
@@ -737,12 +1013,10 @@ pub async fn stop_playback_for_user(
     ctx: &Context,
     store: &StateStore,
     tracker: &VoiceTracker,
+    target_guild: Option<GuildId>,
     user_id: UserId,
 ) -> Result<()> {
-    let (guild_id, user_channel_id) = find_user_voice_channel(ctx, user_id).ok_or_else(|| {
-        BotError::Voice("Ты сейчас не находишься ни в одном голосовом канале на сервере.".into())
-    })?;
-
+    let (guild_id, user_channel_id) = resolve_target_voice_channel(ctx, target_guild, user_id)?;
     check_user_tts_permission(ctx, store, guild_id, user_id).await?;
 
     let bot_id = ctx.cache.current_user().id;
@@ -759,17 +1033,22 @@ pub async fn stop_playback_for_user(
         }
     }
 
+    // Сначала отменяем все синтезы в полёте, затем очищаем встроенную очередь Songbird
+    tracker.bump_generation(guild_id).await;
+
     let manager = songbird::get(ctx)
         .await
         .ok_or_else(|| BotError::Voice("Голосовой менеджер Songbird не инициализирован.".into()))?;
 
     let Some(call_lock) = manager.get(guild_id) else {
-        return Err(BotError::Voice("Бот сейчас не подключён к голосовому каналу.".into()));
+        return Err(BotError::Voice(
+            "Бот сейчас не подключён к голосовому каналу.".into(),
+        ));
     };
 
     {
         let mut call = call_lock.lock().await;
-        call.stop();
+        clear_call_queue(&mut call);
     }
 
     tracker.touch(guild_id).await;
@@ -825,5 +1104,3 @@ mod tests {
         assert!(!path.exists());
     }
 }
-
-

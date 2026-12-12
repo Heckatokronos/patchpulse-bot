@@ -22,7 +22,16 @@ impl NewsCategory {
         let t = title.to_lowercase();
         let u = url.to_lowercase();
 
-        if t.contains("обновление")
+        // Явные признаки блога разработчиков проверяем до общих слов вроде "update"
+        if u.contains("/dev/")
+            || t.contains("новости разработки")
+            || t.contains("dev update")
+            || t.contains("dev blog")
+            || t.contains("взгляд на")
+            || t.contains("состояние игры")
+        {
+            Self::DevBlog
+        } else if t.contains("обновление")
             || t.contains("патч")
             || t.contains("patch")
             || t.contains("update")
@@ -31,12 +40,7 @@ impl NewsCategory {
             || u.contains("-notes")
         {
             Self::PatchNotes
-        } else if t.contains("новости разработки")
-            || t.contains("dev")
-            || t.contains("взгляд на")
-            || t.contains("состояние игры")
-            || u.contains("/dev/")
-        {
+        } else if t.contains("dev") {
             Self::DevBlog
         } else {
             Self::General
@@ -151,7 +155,12 @@ pub struct BotMetrics {
     pub poll_cycles: AtomicU64,
     pub poll_errors: AtomicU64,
     pub riot_key_invalid: AtomicBool,
+    pub riot_status_unauthorized: AtomicBool,
+    pub riot_clash_unauthorized: AtomicBool,
     pub riot_alert_sent: AtomicBool,
+    pub deadlock_checked: AtomicBool,
+    pub deadlock_rss_ok: AtomicBool,
+    pub deadlock_steam_ok: AtomicBool,
     pub last_poll_at: Mutex<Option<DateTime<Utc>>>,
     pub presence: RwLock<PresenceSnapshot>,
 }
@@ -163,10 +172,46 @@ impl BotMetrics {
             poll_cycles: AtomicU64::new(0),
             poll_errors: AtomicU64::new(0),
             riot_key_invalid: AtomicBool::new(false),
+            riot_status_unauthorized: AtomicBool::new(false),
+            riot_clash_unauthorized: AtomicBool::new(false),
             riot_alert_sent: AtomicBool::new(false),
+            deadlock_checked: AtomicBool::new(false),
+            deadlock_rss_ok: AtomicBool::new(false),
+            deadlock_steam_ok: AtomicBool::new(false),
             last_poll_at: Mutex::new(None),
             presence: RwLock::new(PresenceSnapshot::default()),
         }
+    }
+
+    pub fn set_riot_status_auth(&self, unauthorized: bool) {
+        self.riot_status_unauthorized
+            .store(unauthorized, Ordering::Relaxed);
+        self.refresh_riot_key_summary();
+    }
+
+    pub fn set_riot_clash_auth(&self, unauthorized: bool) {
+        self.riot_clash_unauthorized
+            .store(unauthorized, Ordering::Relaxed);
+        self.refresh_riot_key_summary();
+    }
+
+    fn refresh_riot_key_summary(&self) {
+        let invalid = self.riot_status_unauthorized.load(Ordering::Relaxed)
+            || self.riot_clash_unauthorized.load(Ordering::Relaxed);
+        self.riot_key_invalid.store(invalid, Ordering::Relaxed);
+        if !invalid {
+            self.riot_alert_sent.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn is_riot_key_invalid(&self) -> bool {
+        self.riot_key_invalid.load(Ordering::Relaxed)
+    }
+
+    pub fn record_deadlock_sources(&self, rss_ok: bool, steam_ok: bool) {
+        self.deadlock_checked.store(true, Ordering::Relaxed);
+        self.deadlock_rss_ok.store(rss_ok, Ordering::Relaxed);
+        self.deadlock_steam_ok.store(steam_ok, Ordering::Relaxed);
     }
 
     pub fn record_poll_success(&self) {

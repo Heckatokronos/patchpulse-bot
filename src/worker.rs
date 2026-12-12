@@ -1,12 +1,13 @@
 use crate::config::Config;
 use crate::discord::interactions::InteractionStore;
-use crate::discord::publisher::DiscordPublisher;
+use crate::discord::publisher::{DiscordPublisher, NewsDeliveryGate};
 use crate::error::BotError;
 use crate::models::{BotMetrics, NewsCategory};
 use crate::providers::cs2::Cs2Client;
 use crate::providers::deadlock::DeadlockClient;
+use crate::providers::riot::news::extract_lol_patch_number;
 use crate::providers::riot::RiotClient;
-use crate::storage::{GuildSettings, LolNewsFilter, StateStore};
+use crate::storage::{GuildSettings, StateStore};
 use chrono::{Duration, Utc};
 use serenity::all::{GuildId, Http};
 use std::collections::HashMap;
@@ -35,6 +36,7 @@ pub async fn run_background_poller(
     cs2: Arc<Cs2Client>,
     store: Arc<StateStore>,
     interactions: Arc<InteractionStore>,
+    delivery_gate: Arc<NewsDeliveryGate>,
     metrics: Arc<BotMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -61,9 +63,36 @@ pub async fn run_background_poller(
         info!("PatchPulse: запуск плановой проверки LoL, Deadlock и CS2");
 
         let (lol_err, dl_err, cs2_err) = tokio::join!(
-            poll_lol(&publisher, &cfg, &riot, &store, &interactions, &metrics, &guilds),
-            poll_deadlock(&publisher, &cfg, &deadlock, &store, &interactions, &metrics, &guilds),
-            poll_cs2(&publisher, &cfg, &cs2, &store, &interactions, &metrics, &guilds),
+            poll_lol(
+                &publisher,
+                &cfg,
+                &riot,
+                &store,
+                &interactions,
+                &delivery_gate,
+                &metrics,
+                &guilds,
+            ),
+            poll_deadlock(
+                &publisher,
+                &cfg,
+                &deadlock,
+                &store,
+                &interactions,
+                &delivery_gate,
+                &metrics,
+                &guilds,
+            ),
+            poll_cs2(
+                &publisher,
+                &cfg,
+                &cs2,
+                &store,
+                &interactions,
+                &delivery_gate,
+                &metrics,
+                &guilds,
+            ),
         );
 
         metrics.record_poll_success();
@@ -73,25 +102,23 @@ pub async fn run_background_poller(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn poll_lol(
     publisher: &DiscordPublisher<'_>,
     cfg: &Config,
     riot: &RiotClient,
     store: &StateStore,
     interactions: &InteractionStore,
+    delivery_gate: &NewsDeliveryGate,
     metrics: &BotMetrics,
     guilds: &HashMap<GuildId, GuildSettings>,
 ) -> bool {
     let mut had_errors = false;
-
-    if let Ok(ver) = riot.fetch_live_patch_version().await {
-        metrics.update_presence(|p| {
-            p.lol_patch = Some(format!("📌 LoL: Патч {ver}"));
-        });
-    }
+    let mut any_riot_unauthorized = false;
 
     match riot.fetch_status().await {
         Ok(alerts) => {
+            metrics.set_riot_status_auth(false);
             let status_line = if alerts.is_empty() {
                 "✅ LoL: серверы в норме".to_string()
             } else {
@@ -100,26 +127,32 @@ async fn poll_lol(
             metrics.update_presence(|p| p.lol_status = Some(status_line));
 
             for alert in alerts {
-                for (guild_id, settings) in guilds {
+                for &guild_id in guilds.keys() {
+                    let Some(settings) = store.guild_settings(guild_id).await else {
+                        continue;
+                    };
                     let Some(ch) = settings.lol_channel else {
                         continue;
                     };
-                    if store.is_incident_seen(*guild_id, &alert.unique_key).await {
+                    if store.is_incident_seen(guild_id, &alert.unique_key).await {
                         continue;
                     }
                     if let Err(e) = publisher.publish_status(ch, &alert).await {
                         error!("Ошибка публикации статуса LoL для {guild_id}: {e}");
-                    } else {
-                        let _ = store
-                            .mark_incident_seen(*guild_id, alert.unique_key.clone())
-                            .await;
+                    } else if let Err(e) = store
+                        .mark_incident_seen(guild_id, alert.unique_key.clone())
+                        .await
+                    {
+                        error!("Не удалось сохранить отметку инцидента LoL для {guild_id}: {e}");
                     }
                 }
             }
         }
         Err(BotError::RiotUnauthorized { status }) => {
             had_errors = true;
-            handle_riot_unauthorized(publisher, metrics, guilds, status).await;
+            any_riot_unauthorized = true;
+            metrics.set_riot_status_auth(true);
+            error!("Riot API отклонил ключ на /lol/status (HTTP {status})");
         }
         Err(e) => {
             had_errors = true;
@@ -127,56 +160,70 @@ async fn poll_lol(
         }
     }
 
-    match riot.fetch_upcoming_clash().await {
-        Ok(events) => {
-            metrics.riot_key_invalid.store(false, Ordering::Relaxed);
-            metrics.riot_alert_sent.store(false, Ordering::Relaxed);
+    match riot.fetch_clash_schedule().await {
+        Ok(entries) => {
+            metrics.set_riot_clash_auth(false);
 
             let now = Utc::now();
-            let next_clash = events.iter().find(|e| e.start_time > now);
+            let next_clash = entries
+                .iter()
+                .find(|e| !e.cancelled && e.event.start_time > now);
             metrics.update_presence(|p| {
-                p.clash_status = next_clash.map(|ev| {
-                    let diff = ev.start_time - now;
+                p.clash_status = next_clash.map(|entry| {
+                    let diff = entry.event.start_time - now;
                     if diff.num_days() > 0 {
                         format!("🏆 Clash через {}д {}ч", diff.num_days(), diff.num_hours() % 24)
                     } else if diff.num_hours() > 0 {
-                        format!("🏆 Clash через {}ч {}м", diff.num_hours(), diff.num_minutes() % 60)
+                        format!(
+                            "🏆 Clash через {}ч {}м",
+                            diff.num_hours(),
+                            diff.num_minutes() % 60
+                        )
                     } else {
                         format!("⚔️ Clash через {} мин!", diff.num_minutes().max(1))
                     }
                 });
             });
 
-            for event in events {
+            for entry in entries {
+                let event = entry.event;
                 let until_start = event.start_time - now;
-                let should_remind = until_start > Duration::zero()
+                let should_remind = !entry.cancelled
+                    && until_start > Duration::zero()
                     && until_start <= Duration::minutes(cfg.clash_remind_mins);
 
-                for (guild_id, settings) in guilds {
+                for &guild_id in guilds.keys() {
+                    let Some(settings) = store.guild_settings(guild_id).await else {
+                        continue;
+                    };
                     if settings.clash_voice_channel.is_none() && settings.lol_channel.is_none() {
                         continue;
                     }
 
-                    if !store.is_clash_seen(*guild_id, event.phase_id).await {
-                        if let Err(e) = publisher.publish_clash(*guild_id, settings, &event).await {
-                            error!("Ошибка публикации Clash для {guild_id}: {e}");
-                        } else {
-                            info!(
-                                "Опубликован анонс {} на сервере {guild_id}",
-                                event.cup_title
-                            );
-                            let _ = store.mark_clash_seen(*guild_id, event.phase_id).await;
-                        }
+                    if entry.cancelled {
+                        publisher.cancel_clash_phase(guild_id, store, &event).await;
+                        continue;
+                    }
+
+                    if let Err(e) = publisher
+                        .publish_clash_idempotent(guild_id, &settings, store, &event)
+                        .await
+                    {
+                        error!("Ошибка публикации Clash для {guild_id}: {e}");
                     }
 
                     if should_remind
                         && settings.lol_channel.is_some()
-                        && !store.is_clash_reminded(*guild_id, event.phase_id).await
+                        && !store.is_clash_reminded(guild_id, event.phase_id).await
                     {
-                        if let Err(e) = publisher.publish_clash_reminder(settings, &event).await {
+                        if let Err(e) = publisher.publish_clash_reminder(&settings, &event).await {
                             error!("Ошибка отправки напоминания Clash для {guild_id}: {e}");
-                        } else {
-                            let _ = store.mark_clash_reminded(*guild_id, event.phase_id).await;
+                        } else if let Err(e) =
+                            store.mark_clash_reminded(guild_id, event.phase_id).await
+                        {
+                            error!(
+                                "Не удалось сохранить отметку напоминания Clash для {guild_id}: {e}"
+                            );
                         }
                     }
                 }
@@ -184,7 +231,9 @@ async fn poll_lol(
         }
         Err(BotError::RiotUnauthorized { status }) => {
             had_errors = true;
-            handle_riot_unauthorized(publisher, metrics, guilds, status).await;
+            any_riot_unauthorized = true;
+            metrics.set_riot_clash_auth(true);
+            error!("Riot API отклонил ключ на /lol/clash (HTTP {status})");
         }
         Err(e) => {
             had_errors = true;
@@ -192,6 +241,23 @@ async fn poll_lol(
         }
     }
 
+    // Отправляем предупреждение о ключе только после завершения всех проверок Riot за цикл
+    // и помечаем отправленным только если хотя бы один сервер получил уведомление.
+    if any_riot_unauthorized && !metrics.riot_alert_sent.load(Ordering::Relaxed) {
+        let mut delivered = false;
+        for &guild_id in guilds.keys() {
+            if let Some(ch) = store.guild_settings(guild_id).await.and_then(|s| s.lol_channel) {
+                if publisher.publish_riot_key_alert(ch).await.is_ok() {
+                    delivered = true;
+                }
+            }
+        }
+        if delivered {
+            metrics.riot_alert_sent.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let mut found_official_patch = false;
     match riot.fetch_latest_news(cfg.news_fetch_limit).await {
         Ok(articles) => {
             if let Some(first) = articles.first() {
@@ -199,27 +265,30 @@ async fn poll_lol(
                 metrics.update_presence(|p| p.lol_latest = Some(hint));
             }
 
-            for article in articles.into_iter().rev() {
-                for (guild_id, settings) in guilds {
-                    if settings.lol_channel.is_none() {
-                        continue;
-                    }
-                    if settings.lol_news_filter == LolNewsFilter::PatchAndDevOnly
-                        && !article.category.is_patch_or_dev()
-                    {
-                        continue;
-                    }
-                    if store.is_news_seen(*guild_id, &article.url).await {
-                        continue;
-                    }
-                    if let Err(e) = publisher
-                        .publish_news(settings, &article, interactions)
-                        .await
-                    {
-                        error!("Ошибка публикации новости LoL для {guild_id}: {e}");
-                    } else {
-                        let _ = store.mark_news_seen(*guild_id, article.url.clone()).await;
-                    }
+            if let Some(patch_ver) = articles
+                .iter()
+                .filter(|a| a.category == NewsCategory::PatchNotes)
+                .find_map(|a| extract_lol_patch_number(&a.title, &a.url))
+            {
+                found_official_patch = true;
+                metrics.update_presence(|p| {
+                    p.lol_patch = Some(format!("📌 LoL: Патч {patch_ver}"));
+                });
+            }
+
+            for &guild_id in guilds.keys() {
+                if let Err(e) = publisher
+                    .deliver_news_for_guild(
+                        store,
+                        interactions,
+                        delivery_gate,
+                        guild_id,
+                        &articles,
+                        false,
+                    )
+                    .await
+                {
+                    error!("Ошибка публикации новости LoL для {guild_id}: {e}");
                 }
             }
         }
@@ -229,38 +298,39 @@ async fn poll_lol(
         }
     }
 
+    if !found_official_patch
+        && metrics
+            .presence
+            .read()
+            .map(|p| p.lol_patch.is_none())
+            .unwrap_or(false)
+    {
+        if let Ok(ver) = riot.fetch_live_patch_version().await {
+            metrics.update_presence(|p| {
+                p.lol_patch = Some(format!("📌 LoL: Data Dragon {ver}"));
+            });
+        }
+    }
+
     had_errors
 }
 
-async fn handle_riot_unauthorized(
-    publisher: &DiscordPublisher<'_>,
-    metrics: &BotMetrics,
-    guilds: &HashMap<GuildId, GuildSettings>,
-    status: u16,
-) {
-    metrics.riot_key_invalid.store(true, Ordering::Relaxed);
-    error!("Riot API отклонил ключ (HTTP {status})");
-
-    if !metrics.riot_alert_sent.swap(true, Ordering::Relaxed) {
-        for settings in guilds.values() {
-            if let Some(ch) = settings.lol_channel {
-                let _ = publisher.publish_riot_key_alert(ch).await;
-            }
-        }
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn poll_deadlock(
     publisher: &DiscordPublisher<'_>,
     cfg: &Config,
     deadlock: &DeadlockClient,
     store: &StateStore,
     interactions: &InteractionStore,
+    delivery_gate: &NewsDeliveryGate,
     metrics: &BotMetrics,
     guilds: &HashMap<GuildId, GuildSettings>,
 ) -> bool {
-    match deadlock.fetch_latest_news(cfg.news_fetch_limit).await {
-        Ok(articles) => {
+    match deadlock.fetch_latest_news_detailed(cfg.news_fetch_limit).await {
+        Ok(report) => {
+            metrics.record_deadlock_sources(report.rss_ok, report.steam_ok);
+            let articles = report.articles;
+
             if let Some(first) = articles.first() {
                 let hint = truncate_status("🔮 Deadlock: ", &first.title);
                 metrics.update_presence(|p| p.deadlock_latest = Some(hint));
@@ -273,39 +343,39 @@ async fn poll_deadlock(
                 metrics.update_presence(|p| p.deadlock_patch = Some(hint));
             }
 
-            for article in articles.into_iter().rev() {
-                for (guild_id, settings) in guilds {
-                    if settings.deadlock_channel.is_none() {
-                        continue;
-                    }
-                    if store.is_news_seen(*guild_id, &article.url).await {
-                        continue;
-                    }
-                    if let Err(e) = publisher
-                        .publish_news(settings, &article, interactions)
-                        .await
-                    {
-                        error!("Ошибка публикации новости Deadlock для {guild_id}: {e}");
-                    } else {
-                        let _ = store.mark_news_seen(*guild_id, article.url.clone()).await;
-                    }
+            for &guild_id in guilds.keys() {
+                if let Err(e) = publisher
+                    .deliver_news_for_guild(
+                        store,
+                        interactions,
+                        delivery_gate,
+                        guild_id,
+                        &articles,
+                        false,
+                    )
+                    .await
+                {
+                    error!("Ошибка публикации новости Deadlock для {guild_id}: {e}");
                 }
             }
-            false
+            !report.rss_ok || !report.steam_ok
         }
         Err(e) => {
+            metrics.record_deadlock_sources(false, false);
             warn!("Не удалось получить новости Deadlock: {e}");
             true
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn poll_cs2(
     publisher: &DiscordPublisher<'_>,
     cfg: &Config,
     cs2: &Cs2Client,
     store: &StateStore,
     interactions: &InteractionStore,
+    delivery_gate: &NewsDeliveryGate,
     metrics: &BotMetrics,
     guilds: &HashMap<GuildId, GuildSettings>,
 ) -> bool {
@@ -336,22 +406,19 @@ async fn poll_cs2(
                 }
             }
 
-            for article in articles.into_iter().rev() {
-                for (guild_id, settings) in guilds {
-                    if settings.cs2_channel.is_none() {
-                        continue;
-                    }
-                    if store.is_news_seen(*guild_id, &article.url).await {
-                        continue;
-                    }
-                    if let Err(e) = publisher
-                        .publish_news(settings, &article, interactions)
-                        .await
-                    {
-                        error!("Ошибка публикации новости CS2 для {guild_id}: {e}");
-                    } else {
-                        let _ = store.mark_news_seen(*guild_id, article.url.clone()).await;
-                    }
+            for &guild_id in guilds.keys() {
+                if let Err(e) = publisher
+                    .deliver_news_for_guild(
+                        store,
+                        interactions,
+                        delivery_gate,
+                        guild_id,
+                        &articles,
+                        false,
+                    )
+                    .await
+                {
+                    error!("Ошибка публикации новости CS2 для {guild_id}: {e}");
                 }
             }
             false

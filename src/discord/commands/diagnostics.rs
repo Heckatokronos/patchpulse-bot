@@ -44,7 +44,7 @@ pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
 
     let cycles = metrics.poll_cycles.load(Ordering::Relaxed);
     let errors = metrics.poll_errors.load(Ordering::Relaxed);
-    let key_invalid = metrics.riot_key_invalid.load(Ordering::Relaxed);
+    let key_invalid = metrics.is_riot_key_invalid();
 
     let last_poll = metrics
         .last_poll_at
@@ -59,9 +59,30 @@ pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
     let cached_articles = ctx.data().riot.article_cache.read().await.len();
 
     let key_status = if key_invalid {
-        "❌ Недействителен / протух (401/403)"
+        let status_bad = metrics.riot_status_unauthorized.load(Ordering::Relaxed);
+        let clash_bad = metrics.riot_clash_unauthorized.load(Ordering::Relaxed);
+        match (status_bad, clash_bad) {
+            (true, true) => "❌ Отклонён на Status и Clash (401/403)",
+            (true, false) => "⚠️ Отклонён на Status (401/403)",
+            (false, true) => "⚠️ Отклонён на Clash (401/403)",
+            (false, false) => "❌ Недействителен / протух (401/403)",
+        }
     } else {
         "✅ Активен"
+    };
+
+    let deadlock_sources = if !metrics.deadlock_checked.load(Ordering::Relaxed) {
+        "*ещё не проверялись*"
+    } else {
+        match (
+            metrics.deadlock_rss_ok.load(Ordering::Relaxed),
+            metrics.deadlock_steam_ok.load(Ordering::Relaxed),
+        ) {
+            (true, true) => "✅ RSS + Steam",
+            (false, true) => "⚠️ Только Steam (форум RSS недоступен)",
+            (true, false) => "⚠️ Только форум RSS (Steam недоступен)",
+            (false, false) => "❌ Оба источника недоступны",
+        }
     };
 
     let embed = CreateEmbed::new()
@@ -71,6 +92,7 @@ pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
 - **Последний цикл опроса:** {last_poll}\n\
 - **Циклов / ошибок API:** {cycles} / {errors}\n\
 - **Статус Riot API Key:** {key_status}\n\
+- **Источники Deadlock:** {deadlock_sources}\n\
 - **Подключено серверов:** {guilds_count}\n\
 - **Статей в RAM-кэше:** {cached_articles}\n\
 - **Размер `state.json`:** {:.1} КБ",

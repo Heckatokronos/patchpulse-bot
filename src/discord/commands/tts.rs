@@ -1,4 +1,6 @@
-use crate::discord::tts::{speak_text_for_user, TtsVoice};
+use crate::discord::tts::{
+    leave_voice_channel, speak_text_for_user, stop_playback_for_user, TtsVoice,
+};
 use crate::discord::Context;
 use crate::error::BotError;
 
@@ -39,6 +41,7 @@ pub async fn say(
         &ctx.data().cfg,
         &ctx.data().store,
         &ctx.data().voice_tracker,
+        ctx.guild_id(),
         ctx.author().id,
         &text,
         false,
@@ -46,7 +49,7 @@ pub async fn say(
     .await
     {
         Ok((_, ch_id)) => {
-            ctx.say(format!("🔊 Озвучено в <#{ch_id}>.")).await?;
+            ctx.say(format!("🔊 Добавлено в очередь для <#{ch_id}>.")).await?;
         }
         Err(e) => {
             ctx.say(format!("❌ {e}")).await?;
@@ -59,27 +62,25 @@ pub async fn say(
 #[poise::command(slash_command, guild_only)]
 pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     let guild_id = ctx.guild_id().expect("Команда только для сервера");
-    ctx.data().voice_tracker.remove(guild_id).await;
+    let left = leave_voice_channel(ctx.serenity_context(), &ctx.data().voice_tracker, guild_id)
+        .await?;
 
-    if let Some(manager) = songbird::get(ctx.serenity_context()).await {
-        if manager.get(guild_id).is_some() {
-            let _ = manager.remove(guild_id).await;
-            ctx.say("👋 Вышел из голосового канала.").await?;
-            return Ok(());
-        }
+    if left {
+        ctx.say("👋 Вышел из голосового канала.").await?;
+    } else {
+        ctx.say("Я сейчас не нахожусь в голосовом канале.").await?;
     }
-    ctx.say("Я сейчас не нахожусь в голосовом канале.").await?;
     Ok(())
 }
-
 
 /// Остановить текущую озвучку и очистить очередь TTS
 #[poise::command(slash_command)]
 pub async fn stop(ctx: Context<'_>) -> Result<(), BotError> {
-    crate::discord::tts::stop_playback_for_user(
+    stop_playback_for_user(
         ctx.serenity_context(),
         &ctx.data().store,
         &ctx.data().voice_tracker,
+        ctx.guild_id(),
         ctx.author().id,
     )
     .await?;
@@ -92,5 +93,3 @@ pub async fn stop(ctx: Context<'_>) -> Result<(), BotError> {
     .await?;
     Ok(())
 }
-
-

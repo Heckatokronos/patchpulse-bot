@@ -1,4 +1,6 @@
 const STEAM_CLAN_IMAGE_CDN: &str = "https://clan.fastly.steamstatic.com/images";
+const ESCAPED_LBRACKET_SENTINEL: char = '\u{E000}';
+const ESCAPED_RBRACKET_SENTINEL: char = '\u{E001}';
 
 /// Безопасно обрезает строку по количеству символов UTF-8 с многоточием.
 pub fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
@@ -75,8 +77,12 @@ pub fn extract_steam_news_content(raw: &str) -> (String, Option<String>) {
             continue;
         }
 
-        // Выделяем BBCode-заголовки в Markdown и нормализуем переносы
+        // Выделяем BBCode-заголовки в Markdown и нормализуем переносы абзацев
         let formatted = line
+            .replace("[p]", "\n")
+            .replace("[/p]", "\n")
+            .replace("[P]", "\n")
+            .replace("[/P]", "\n")
             .replace("[h1]", "\n**")
             .replace("[/h1]", "**\n")
             .replace("[h2]", "\n**")
@@ -91,8 +97,92 @@ pub fn extract_steam_news_content(raw: &str) -> (String, Option<String>) {
     (cleaned_lines.join("\n"), first_image)
 }
 
-pub fn clean_rich_text(raw: &str, max_chars: usize, strip_bbcode: bool, filter_boilerplate: bool) -> String {
-    let pre = raw
+/// Удаляет только похожие на HTML/BBCode теги, не трогая обычные знаки сравнения вроде `HP < 50%`.
+fn strip_markup(input: &str, strip_bbcode: bool) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < len {
+        let ch = chars[i];
+
+        if ch == '<'
+            && i + 1 < len
+            && (chars[i + 1].is_ascii_alphabetic() || matches!(chars[i + 1], '/' | '!' | '?'))
+        {
+            let mut j = i + 2;
+            let mut found_end = None;
+            let limit = (i + 512).min(len);
+            while j < limit {
+                if chars[j] == '>' {
+                    found_end = Some(j);
+                    break;
+                }
+                if chars[j] == '<' {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found_end {
+                i = end + 1;
+                continue;
+            }
+        }
+
+        if strip_bbcode
+            && ch == '['
+            && i + 1 < len
+            && (chars[i + 1].is_ascii_alphabetic() || matches!(chars[i + 1], '/' | '*'))
+        {
+            let mut j = i + 2;
+            let mut found_end = None;
+            let limit = (i + 256).min(len);
+            while j < limit {
+                if chars[j] == ']' {
+                    found_end = Some(j);
+                    break;
+                }
+                if chars[j] == '[' || chars[j] == '\n' {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found_end {
+                i = end + 1;
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
+pub fn clean_rich_text(
+    raw: &str,
+    max_chars: usize,
+    strip_bbcode: bool,
+    filter_boilerplate: bool,
+) -> String {
+    let mut pre = raw.to_string();
+    if strip_bbcode {
+        pre = pre
+            .replace(r"\[", &ESCAPED_LBRACKET_SENTINEL.to_string())
+            .replace(r"\]", &ESCAPED_RBRACKET_SENTINEL.to_string())
+            .replace("[p]", "\n")
+            .replace("[/p]", "\n")
+            .replace("[P]", "\n")
+            .replace("[/P]", "\n")
+            .replace("[list]", "\n")
+            .replace("[/list]", "\n")
+            .replace("[hr]", "\n")
+            .replace("[/hr]", "\n");
+    }
+
+    let pre = pre
         .replace("<br>", "\n")
         .replace("<br/>", "\n")
         .replace("<br />", "\n")
@@ -107,20 +197,9 @@ pub fn clean_rich_text(raw: &str, max_chars: usize, strip_bbcode: bool, filter_b
         .replace("&#39;", "'")
         .replace("&#10;", "\n");
 
-    let mut stripped = String::with_capacity(pre.len());
-    let mut in_tag = false;
-    let mut in_bbcode = false;
-
-    for ch in pre.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            '[' if strip_bbcode => in_bbcode = true,
-            ']' if strip_bbcode => in_bbcode = false,
-            _ if !in_tag && !in_bbcode => stripped.push(ch),
-            _ => {}
-        }
-    }
+    let stripped = strip_markup(&pre, strip_bbcode)
+        .replace(ESCAPED_LBRACKET_SENTINEL, "[")
+        .replace(ESCAPED_RBRACKET_SENTINEL, "]");
 
     let lines: Vec<String> = stripped
         .lines()
@@ -145,29 +224,42 @@ pub fn clean_rich_text(raw: &str, max_chars: usize, strip_bbcode: bool, filter_b
     if joined.chars().count() <= max_chars {
         return joined;
     }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
 
+    // Резервируем 2 символа под "\n…", чтобы итоговая строка строго укладывалась в max_chars
+    let line_budget = max_chars.saturating_sub(2);
     let mut cut = String::new();
+    let mut cut_chars = 0usize;
     for line in &lines {
+        let line_len = line.chars().count();
         let next_len = if cut.is_empty() {
-            line.chars().count()
+            line_len
         } else {
-            cut.chars().count() + 1 + line.chars().count()
+            cut_chars + 1 + line_len
         };
-        if next_len > max_chars {
+        if next_len > line_budget {
             break;
         }
         if !cut.is_empty() {
             cut.push('\n');
+            cut_chars += 1;
         }
         cut.push_str(line);
+        cut_chars += line_len;
     }
 
     if !cut.is_empty() {
         format!("{cut}\n…")
     } else {
-        let truncated: String = joined.chars().take(max_chars).collect();
+        let truncated: String = joined.chars().take(max_chars - 1).collect();
         let trimmed = truncated
             .rfind(' ')
+            .filter(|&idx| idx > 0)
             .map(|idx| &truncated[..idx])
             .unwrap_or(&truncated);
         format!("{}…", trimmed.trim_end())

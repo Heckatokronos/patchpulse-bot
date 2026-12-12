@@ -28,8 +28,11 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
 
+      - name: Run unit and regression tests
+        run: cargo test --locked --all-targets
+
       - name: Build release binary
-        run: cargo build --release --target x86_64-unknown-linux-musl
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
 
       - name: Upload to Latest Release
         uses: softprops/action-gh-release@v2

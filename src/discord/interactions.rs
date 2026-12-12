@@ -2,10 +2,12 @@ use crate::error::Result;
 use crate::providers::text::truncate_with_ellipsis;
 use serenity::all::{
     ButtonStyle, ComponentInteraction, Context, CreateActionRow, CreateButton, CreateEmbed,
-    CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage, UserId,
+    CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage, MessageId,
+    UserId,
 };
 use std::collections::{HashMap, VecDeque};
-use tokio::sync::RwLock;
+use std::sync::Arc;
+use tokio::sync::{Mutex, RwLock};
 
 pub const READ_ARTICLE_PREFIX: &str = "pp_read:";
 pub const LFG_PREFIX: &str = "pp_lfg:";
@@ -13,16 +15,25 @@ pub const LFG_ACTION_LEAVE: &str = "leave";
 pub const LFG_TITLE_PREFIX: &str = "⚔️ Сбор команды на Clash: ";
 
 const MAX_FULL_ARTICLES: usize = 100;
+const MAX_LFG_MESSAGES: usize = 200;
 
 #[derive(Default)]
 pub struct InteractionStore {
     articles: RwLock<ArticleRing>,
+    lfg_locks: RwLock<HashMap<MessageId, Arc<Mutex<()>>>>,
+    lfg_states: RwLock<LfgStateRing>,
 }
 
 #[derive(Default)]
 struct ArticleRing {
     order: VecDeque<String>,
     map: HashMap<String, (String, String)>, // id -> (title, full_description)
+}
+
+#[derive(Default)]
+struct LfgStateRing {
+    order: VecDeque<MessageId>,
+    map: HashMap<MessageId, HashMap<ClashRole, UserId>>,
 }
 
 impl InteractionStore {
@@ -34,24 +45,90 @@ impl InteractionStore {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         title.hash(&mut hasher);
-        full_text.len().hash(&mut hasher);
-        let id = format!("{:x}", hasher.finish());
+        full_text.hash(&mut hasher);
+        let base_id = format!("{:x}", hasher.finish());
 
         let mut guard = self.articles.write().await;
-        if !guard.map.contains_key(&id) {
-            if guard.order.len() >= MAX_FULL_ARTICLES {
-                if let Some(old) = guard.order.pop_front() {
-                    guard.map.remove(&old);
-                }
+        let mut id = base_id.clone();
+        let mut suffix = 1u32;
+        while let Some((existing_title, existing_body)) = guard.map.get(&id) {
+            if *existing_title == title && *existing_body == full_text {
+                return id;
             }
-            guard.order.push_back(id.clone());
-            guard.map.insert(id.clone(), (title, full_text));
+            id = format!("{base_id}-{suffix}");
+            suffix += 1;
         }
+
+        if guard.order.len() >= MAX_FULL_ARTICLES {
+            if let Some(old) = guard.order.pop_front() {
+                guard.map.remove(&old);
+            }
+        }
+        guard.order.push_back(id.clone());
+        guard.map.insert(id.clone(), (title, full_text));
         id
     }
 
     pub async fn get_article(&self, id: &str) -> Option<(String, String)> {
         self.articles.read().await.map.get(id).cloned()
+    }
+
+    async fn lfg_lock(&self, message_id: MessageId) -> Arc<Mutex<()>> {
+        if let Some(lock) = self.lfg_locks.read().await.get(&message_id).cloned() {
+            return lock;
+        }
+        let mut guard = self.lfg_locks.write().await;
+        if guard.len() >= MAX_LFG_MESSAGES {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        guard
+            .entry(message_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn get_lfg_slots(&self, message_id: MessageId) -> Option<HashMap<ClashRole, UserId>> {
+        self.lfg_states.read().await.map.get(&message_id).cloned()
+    }
+
+    async fn set_lfg_slots(&self, message_id: MessageId, slots: HashMap<ClashRole, UserId>) {
+        let mut guard = self.lfg_states.write().await;
+        if !guard.map.contains_key(&message_id) {
+            if guard.order.len() >= MAX_LFG_MESSAGES {
+                if let Some(old) = guard.order.pop_front() {
+                    guard.map.remove(&old);
+                }
+            }
+            guard.order.push_back(message_id);
+        }
+        guard.map.insert(message_id, slots);
+    }
+
+    /// Применяет действие игрока к составу Clash. Вызывается под per-message блокировкой.
+    pub fn apply_lfg_action(
+        slots: &mut HashMap<ClashRole, UserId>,
+        action: &str,
+        user_id: UserId,
+    ) -> std::result::Result<(), &'static str> {
+        if action == LFG_ACTION_LEAVE {
+            slots.retain(|_, uid| *uid != user_id);
+            return Ok(());
+        }
+        if let Some(role) = ClashRole::from_code(action) {
+            match slots.get(&role).copied() {
+                Some(current) if current == user_id => {
+                    slots.remove(&role);
+                }
+                Some(_) => {
+                    return Err("Эта роль уже занята другим игроком.");
+                }
+                None => {
+                    slots.retain(|_, uid| *uid != user_id);
+                    slots.insert(role, user_id);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -200,7 +277,7 @@ pub async fn handle_component_interaction(
                 )
                 .ephemeral(true),
             None => CreateInteractionResponseMessage::new()
-                .content("Полный текст этой публикации уже вытеснен из кэша памяти - откройте ссылку в заголовке поста.")
+                .content("Предпросмотр этой публикации уже вытеснен из кэша памяти - откройте ссылку на оригинал.")
                 .ephemeral(true),
         };
 
@@ -211,6 +288,10 @@ pub async fn handle_component_interaction(
     }
 
     if let Some(action) = custom_id.strip_prefix(LFG_PREFIX) {
+        let msg_id = interaction.message.id;
+        let msg_lock = store.lfg_lock(msg_id).await;
+        let _guard = msg_lock.lock().await;
+
         let Some(embed) = interaction.message.embeds.first() else {
             return Ok(());
         };
@@ -221,35 +302,36 @@ pub async fn handle_component_interaction(
             .unwrap_or("Турнир Clash")
             .to_string();
 
-        let desc = embed.description.as_deref().unwrap_or("");
-        let mut slots = parse_slots_from_description(desc);
-        let user_id = interaction.user.id;
-
-        if action == LFG_ACTION_LEAVE {
-            slots.retain(|_, uid| *uid != user_id);
-        } else if let Some(role) = ClashRole::from_code(action) {
-            match slots.get(&role).copied() {
-                Some(current) if current == user_id => {
-                    slots.remove(&role);
-                }
-                Some(_) => {
-                    interaction
-                        .create_response(
-                            &ctx.http,
-                            CreateInteractionResponse::Message(
-                                CreateInteractionResponseMessage::new()
-                                    .content("Эта роль уже занята другим игроком.")
-                                    .ephemeral(true),
-                            ),
-                        )
-                        .await?;
-                    return Ok(());
-                }
-                None => {
-                    slots.retain(|_, uid| *uid != user_id);
-                    slots.insert(role, user_id);
-                }
+        // Берём актуальное состояние из памяти (защита от гонки) либо перечитываем из Discord
+        let mut slots = match store.get_lfg_slots(msg_id).await {
+            Some(cached) => cached,
+            None => {
+                let latest_desc = match interaction.channel_id.message(&ctx.http, msg_id).await {
+                    Ok(fresh_msg) => fresh_msg
+                        .embeds
+                        .first()
+                        .and_then(|e| e.description.clone())
+                        .unwrap_or_default(),
+                    Err(_) => embed.description.clone().unwrap_or_default(),
+                };
+                parse_slots_from_description(&latest_desc)
             }
+        };
+
+        if let Err(err_msg) =
+            InteractionStore::apply_lfg_action(&mut slots, action, interaction.user.id)
+        {
+            interaction
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(err_msg)
+                            .ephemeral(true),
+                    ),
+                )
+                .await?;
+            return Ok(());
         }
 
         let updated_embed = build_lfg_embed(&title, &slots);
@@ -263,7 +345,30 @@ pub async fn handle_component_interaction(
                 ),
             )
             .await?;
+        store.set_lfg_slots(msg_id, slots).await;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lfg_actions_preserve_distinct_players_and_block_occupied_role() {
+        let mut slots = HashMap::new();
+        let u1 = UserId::new(1);
+        let u2 = UserId::new(2);
+
+        assert!(InteractionStore::apply_lfg_action(&mut slots, "top", u1).is_ok());
+        assert!(InteractionStore::apply_lfg_action(&mut slots, "mid", u2).is_ok());
+        assert_eq!(slots.get(&ClashRole::Top), Some(&u1));
+        assert_eq!(slots.get(&ClashRole::Mid), Some(&u2));
+
+        // Попытка второго игрока занять уже занятый Top должна отклоняться
+        assert!(InteractionStore::apply_lfg_action(&mut slots, "top", u2).is_err());
+        assert_eq!(slots.get(&ClashRole::Top), Some(&u1));
+        assert_eq!(slots.get(&ClashRole::Mid), Some(&u2));
+    }
 }

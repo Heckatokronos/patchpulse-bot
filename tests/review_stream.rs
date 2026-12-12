@@ -1,0 +1,81 @@
+//! Проверка потокового приёма TTS при немедленном и отложенном чтении из очереди.
+
+pub use patchpulse_bot::{config, error, storage};
+
+#[allow(dead_code)]
+mod streamed_voice {
+    include!("../src/discord/tts.rs");
+
+    use std::io::Read;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    const RESPONSE_SIZE: usize = 256 * 1024;
+
+    async fn measure(delay: Duration) -> usize {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}/tts", listener.local_addr().unwrap());
+        let cfg = Config {
+            discord_token: String::new(),
+            riot_api_key: String::new(),
+            riot_platform: String::new(),
+            news_locale: String::new(),
+            state_path: String::new(),
+            poll_interval_secs: 300,
+            presence_rotate_secs: 45,
+            news_fetch_limit: 5,
+            clash_remind_mins: 35,
+            edge_tts_bin: String::new(),
+            tts_timeout_secs: 2,
+            tts_max_chars: 500,
+            tts_idle_timeout_secs: 900,
+            tts_rate: "+0%".into(),
+            tts_daemon_url: url,
+        };
+        let tracker = Arc::new(VoiceTracker::new());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let got = socket.read(&mut buf).await.unwrap();
+            assert!(got > 0);
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {RESPONSE_SIZE}\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            for _ in 0..(RESPONSE_SIZE / 8192) {
+                socket.write_all(&[42; 8192]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            socket.shutdown().await.unwrap();
+        });
+        let input = build_audio_input(&cfg, tracker, TtsVoice::DmitryRu.edge_id(), "test")
+            .await
+            .unwrap();
+        let Input::Live(LiveInput::Raw(mut stream), _) = input else {
+            panic!("Ожидается исходный аудиопоток");
+        };
+        tokio::time::sleep(delay).await;
+        let actual = tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::new();
+            let result = stream.input.read_to_end(&mut buf);
+            assert!(result.is_ok(), "Ошибка чтения потока: {result:?}");
+            buf.len()
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        actual
+    }
+
+    #[tokio::test]
+    async fn buffered_audio_immediate_control() {
+        assert_eq!(measure(Duration::ZERO).await, RESPONSE_SIZE);
+    }
+
+    #[tokio::test]
+    async fn buffered_audio_after_previous_track() {
+        // Задержка превышает базовый сетевой таймаут (2с) - проверяем, что ожидающий трек не обрезается
+        assert_eq!(measure(Duration::from_secs(4)).await, RESPONSE_SIZE);
+    }
+}

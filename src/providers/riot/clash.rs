@@ -24,21 +24,25 @@ struct ClashSchedule {
     cancelled: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ClashScheduleEntry {
+    pub event: ClashPhaseEvent,
+    pub cancelled: bool,
+}
+
 impl RiotClient {
-    pub async fn fetch_upcoming_clash(&self) -> Result<Vec<ClashPhaseEvent>> {
+    /// Возвращает все будущие фазы Clash, включая отменённые (для синхронизации событий в Discord).
+    pub async fn fetch_clash_schedule(&self) -> Result<Vec<ClashScheduleEntry>> {
         let url = format!(
             "https://{}.api.riotgames.com/lol/clash/v1/tournaments",
             self.platform
         );
         let tournaments: Vec<ClashTournament> = self.get_json(&url).await?;
         let now = Utc::now();
-        let mut events = Vec::new();
+        let mut entries = Vec::new();
 
         for tour in tournaments {
             for phase in tour.schedule {
-                if phase.cancelled {
-                    continue;
-                }
                 let Some(start_time) = DateTime::from_timestamp_millis(phase.start_time) else {
                     continue;
                 };
@@ -49,17 +53,32 @@ impl RiotClient {
                 };
 
                 if start_time > now {
-                    events.push(ClashPhaseEvent {
-                        phase_id: phase.id,
-                        cup_title: format!("Clash: {} ({})", tour.name_key, tour.name_key_secondary),
-                        registration_time,
-                        start_time,
+                    entries.push(ClashScheduleEntry {
+                        event: ClashPhaseEvent {
+                            phase_id: phase.id,
+                            cup_title: format!(
+                                "Clash: {} ({})",
+                                tour.name_key, tour.name_key_secondary
+                            ),
+                            registration_time,
+                            start_time,
+                        },
+                        cancelled: phase.cancelled,
                     });
                 }
             }
         }
 
-        events.sort_by_key(|e| e.start_time);
-        Ok(events)
+        entries.sort_by_key(|e| e.event.start_time);
+        Ok(entries)
+    }
+
+    pub async fn fetch_upcoming_clash(&self) -> Result<Vec<ClashPhaseEvent>> {
+        let entries = self.fetch_clash_schedule().await?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| !e.cancelled)
+            .map(|e| e.event)
+            .collect())
     }
 }

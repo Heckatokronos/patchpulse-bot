@@ -1,19 +1,15 @@
-mod config;
-mod discord;
-mod error;
-mod models;
-mod providers;
-mod storage;
-mod worker;
-
-use config::{Config, APP_VERSION};
-use discord::interactions::InteractionStore;
-use discord::tts::VoiceTracker;
-use discord::{build_framework, AppState, ComponentHandler};
-use models::BotMetrics;
-use providers::cs2::Cs2Client;
-use providers::deadlock::DeadlockClient;
-use providers::riot::RiotClient;
+use patchpulse_bot::config::{Config, APP_VERSION};
+use patchpulse_bot::discord::interactions::InteractionStore;
+use patchpulse_bot::discord::publisher::NewsDeliveryGate;
+use patchpulse_bot::discord::tts::VoiceTracker;
+use patchpulse_bot::discord::{build_framework, AppState, ComponentHandler};
+use patchpulse_bot::error;
+use patchpulse_bot::models::BotMetrics;
+use patchpulse_bot::providers::cs2::Cs2Client;
+use patchpulse_bot::providers::deadlock::DeadlockClient;
+use patchpulse_bot::providers::riot::RiotClient;
+use patchpulse_bot::storage;
+use patchpulse_bot::worker;
 use serenity::all::{ClientBuilder, GatewayIntents};
 use songbird::SerenityInit;
 use std::sync::atomic::AtomicBool;
@@ -40,6 +36,7 @@ async fn main() -> error::Result<()> {
     let deadlock = Arc::new(DeadlockClient::new());
     let cs2 = Arc::new(Cs2Client::new());
     let interactions = Arc::new(InteractionStore::new());
+    let delivery_gate = Arc::new(NewsDeliveryGate::new());
     let metrics = Arc::new(BotMetrics::new());
     let voice_tracker = Arc::new(VoiceTracker::new());
 
@@ -52,6 +49,7 @@ async fn main() -> error::Result<()> {
         cs2: Arc::clone(&cs2),
         store: Arc::clone(&store),
         interactions: Arc::clone(&interactions),
+        delivery_gate: Arc::clone(&delivery_gate),
         metrics: Arc::clone(&metrics),
         voice_tracker: Arc::clone(&voice_tracker),
     });
@@ -85,6 +83,7 @@ async fn main() -> error::Result<()> {
         cs2,
         store,
         interactions,
+        delivery_gate,
         metrics,
         shutdown_rx,
     ));

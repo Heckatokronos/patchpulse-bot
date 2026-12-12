@@ -3,7 +3,6 @@ use crate::discord::publisher::DiscordPublisher;
 use crate::discord::Context;
 use crate::error::BotError;
 use crate::providers::text::truncate_with_ellipsis;
-use crate::storage::LolNewsFilter;
 use serenity::all::{CreateEmbed, CreateEmbedFooter};
 use std::collections::HashMap;
 
@@ -19,6 +18,24 @@ pub enum NewsTarget {
     Cs2,
 }
 
+fn url_matches_target(url: &str, target: NewsTarget) -> bool {
+    let lower = url.to_ascii_lowercase();
+    match target {
+        NewsTarget::All => true,
+        NewsTarget::Lol => lower.contains("leagueoflegends.com"),
+        NewsTarget::Deadlock => {
+            lower.contains("playdeadlock.com")
+                || lower.contains("/1422450")
+                || lower.contains("deadlock")
+        }
+        NewsTarget::Cs2 => {
+            lower.contains("/730")
+                || lower.contains("counter-strike")
+                || lower.contains("counterstrike")
+        }
+    }
+}
+
 /// Принудительно проверить или перевыгрузить последние новости
 #[poise::command(
     slash_command,
@@ -28,7 +45,7 @@ pub enum NewsTarget {
 pub async fn news(
     ctx: Context<'_>,
     #[description = "Какие новости проверить (по умолчанию: все)"] game: Option<NewsTarget>,
-    #[description = "Очистить кэш просмотренных новостей для этого сервера (по умолчанию: нет)"]
+    #[description = "Очистить кэш просмотренных новостей для выбранной игры (по умолчанию: нет)"]
     reset_cache: Option<bool>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
@@ -39,70 +56,58 @@ pub async fn news(
         return Ok(());
     };
 
+    let target = game.unwrap_or(NewsTarget::All);
     let reset = reset_cache.unwrap_or(false);
     if reset {
-        ctx.data().store.clear_seen_news(guild_id).await?;
+        if matches!(target, NewsTarget::All) {
+            ctx.data().store.clear_seen_news(guild_id).await?;
+        } else {
+            ctx.data()
+                .store
+                .clear_seen_news_matching(guild_id, |url| url_matches_target(url, target))
+                .await?;
+        }
     }
 
     let limit = ctx.data().cfg.news_fetch_limit;
-    let target = game.unwrap_or(NewsTarget::All);
     let publisher = DiscordPublisher::new(ctx.serenity_context().http.as_ref());
+    let store = &ctx.data().store;
     let interactions = &ctx.data().interactions;
+    let delivery_gate = &ctx.data().delivery_gate;
     let mut lol_sent = 0usize;
     let mut deadlock_sent = 0usize;
     let mut cs2_sent = 0usize;
 
     if matches!(target, NewsTarget::All | NewsTarget::Lol) && settings.lol_channel.is_some() {
         let articles = ctx.data().riot.fetch_latest_news(limit).await?;
-        for article in articles.into_iter().rev() {
-            if settings.lol_news_filter == LolNewsFilter::PatchAndDevOnly
-                && !article.category.is_patch_or_dev()
-            {
-                continue;
-            }
-            if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
-                continue;
-            }
-            publisher
-                .publish_news(&settings, &article, interactions)
-                .await?;
-            ctx.data().store.mark_news_seen(guild_id, article.url).await?;
-            lol_sent += 1;
-        }
+        lol_sent = publisher
+            .deliver_news_for_guild(store, interactions, delivery_gate, guild_id, &articles, reset)
+            .await?;
     }
 
     if matches!(target, NewsTarget::All | NewsTarget::Deadlock)
         && settings.deadlock_channel.is_some()
     {
         let articles = ctx.data().deadlock.fetch_latest_news(limit).await?;
-        for article in articles.into_iter().rev() {
-            if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
-                continue;
-            }
-            publisher
-                .publish_news(&settings, &article, interactions)
-                .await?;
-            ctx.data().store.mark_news_seen(guild_id, article.url).await?;
-            deadlock_sent += 1;
-        }
+        deadlock_sent = publisher
+            .deliver_news_for_guild(store, interactions, delivery_gate, guild_id, &articles, reset)
+            .await?;
     }
 
     if matches!(target, NewsTarget::All | NewsTarget::Cs2) && settings.cs2_channel.is_some() {
         let articles = ctx.data().cs2.fetch_latest_news(limit).await?;
-        for article in articles.into_iter().rev() {
-            if !reset && ctx.data().store.is_news_seen(guild_id, &article.url).await {
-                continue;
-            }
-            publisher
-                .publish_news(&settings, &article, interactions)
-                .await?;
-            ctx.data().store.mark_news_seen(guild_id, article.url).await?;
-            cs2_sent += 1;
-        }
+        cs2_sent = publisher
+            .deliver_news_for_guild(store, interactions, delivery_gate, guild_id, &articles, reset)
+            .await?;
     }
 
     let cache_note = if reset {
-        " (кэш этого сервера очищен)"
+        match target {
+            NewsTarget::All => " (кэш этого сервера очищен)",
+            NewsTarget::Lol => " (кэш LoL очищен)",
+            NewsTarget::Deadlock => " (кэш Deadlock очищен)",
+            NewsTarget::Cs2 => " (кэш CS2 очищен)",
+        }
     } else {
         ""
     };
@@ -120,6 +125,8 @@ pub async fn clash_lfg(
     ctx: Context<'_>,
     #[description = "Название турнира или день (необязательно)"] title: Option<String>,
 ) -> Result<(), BotError> {
+    ctx.defer().await?;
+
     let cup_name = match title {
         Some(t) if !t.trim().is_empty() => t,
         _ => match ctx.data().riot.fetch_upcoming_clash().await {

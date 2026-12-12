@@ -29,8 +29,19 @@ struct SteamNewsItem {
     date: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct DeadlockFetchReport {
+    pub articles: Vec<NewsArticle>,
+    pub rss_ok: bool,
+    pub steam_ok: bool,
+}
+
 impl DeadlockClient {
     pub async fn fetch_latest_news(&self, limit: usize) -> Result<Vec<NewsArticle>> {
+        Ok(self.fetch_latest_news_detailed(limit).await?.articles)
+    }
+
+    pub async fn fetch_latest_news_detailed(&self, limit: usize) -> Result<DeadlockFetchReport> {
         let (forum_res, steam_res) = tokio::join!(
             self.fetch_forum_rss(limit),
             self.fetch_steam_news(limit),
@@ -39,9 +50,14 @@ impl DeadlockClient {
         let mut dated_articles: Vec<(i64, NewsArticle)> = Vec::new();
         let mut forum_err = None;
         let mut steam_err = None;
+        let mut rss_ok = false;
+        let mut steam_ok = false;
 
         match forum_res {
-            Ok(items) => dated_articles.extend(items),
+            Ok(items) => {
+                rss_ok = true;
+                dated_articles.extend(items);
+            }
             Err(e) => {
                 warn!("Не удалось получить RSS форума Deadlock: {e}");
                 forum_err = Some(e);
@@ -50,6 +66,7 @@ impl DeadlockClient {
 
         match steam_res {
             Ok(items) => {
+                steam_ok = true;
                 for (ts, item) in items {
                     if !dated_articles.iter().any(|(_, a)| a.url == item.url) {
                         dated_articles.push((ts, item));
@@ -68,7 +85,11 @@ impl DeadlockClient {
             )));
         }
 
-        Ok(merge_and_limit_articles(dated_articles, limit))
+        Ok(DeadlockFetchReport {
+            articles: merge_and_limit_articles(dated_articles, limit),
+            rss_ok,
+            steam_ok,
+        })
     }
 
     async fn fetch_forum_rss(&self, limit: usize) -> Result<Vec<(i64, NewsArticle)>> {

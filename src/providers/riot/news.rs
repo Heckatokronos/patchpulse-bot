@@ -169,3 +169,64 @@ fn extract_meta_description(html: &str) -> Option<String> {
     }
     None
 }
+
+/// Извлекает официальный номер патча (например, `26.24`) из заголовка или URL патчноута LoL.
+pub fn extract_lol_patch_number(title: &str, url: &str) -> Option<String> {
+    for token in title.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let trimmed = token.trim_matches('.');
+        if let Some((major, minor)) = trimmed.split_once('.') {
+            if !minor.contains('.')
+                && (1..=2).contains(&major.len())
+                && (1..=2).contains(&minor.len())
+                && major.parse::<u32>().is_ok_and(|m| m >= 10)
+                && minor.parse::<u32>().is_ok_and(|n| n > 0)
+            {
+                return Some(format!("{major}.{minor}"));
+            }
+        }
+    }
+
+    let lower_url = url.to_ascii_lowercase();
+    if let Some(pos) = lower_url.find("patch-") {
+        let rest = &lower_url[pos + 6..];
+        let mut parts = rest.split('-');
+        if let (Some(major), Some(minor)) = (parts.next(), parts.next()) {
+            if (1..=2).contains(&major.len())
+                && (1..=2).contains(&minor.len())
+                && major.chars().all(|c| c.is_ascii_digit())
+                && minor.chars().all(|c| c.is_ascii_digit())
+                && major.parse::<u32>().is_ok_and(|m| m >= 10)
+                && minor.parse::<u32>().is_ok_and(|n| n > 0)
+            {
+                return Some(format!("{major}.{minor}"));
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_lol_patch_number_reads_official_patch_number() {
+        assert_eq!(
+            extract_lol_patch_number(
+                "Список изменений обновления 26.24",
+                "https://www.leagueoflegends.com/ru-ru/news/game-updates/league-of-legends-patch-26-24-notes/"
+            )
+            .as_deref(),
+            Some("26.24")
+        );
+        assert_eq!(
+            extract_lol_patch_number(
+                "Patch Notes",
+                "https://www.leagueoflegends.com/en-us/news/game-updates/patch-26-24-notes/"
+            )
+            .as_deref(),
+            Some("26.24")
+        );
+    }
+}

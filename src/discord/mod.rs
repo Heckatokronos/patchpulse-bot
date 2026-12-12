@@ -11,14 +11,16 @@ use crate::providers::deadlock::DeadlockClient;
 use crate::providers::riot::RiotClient;
 use crate::storage::StateStore;
 use interactions::InteractionStore;
+use publisher::NewsDeliveryGate;
 use serenity::all::{
-    ActivityData, EventHandler, Interaction, Message, OnlineStatus, Ready, VoiceState,
+    ActivityData, EventHandler, Guild, Interaction, Message, OnlineStatus, Ready, UnavailableGuild,
+    VoiceState,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
-use tokio::time::{interval, Duration, MissedTickBehavior};
-use tracing::{error, info};
+use tokio::time::{interval, sleep, Duration, MissedTickBehavior};
+use tracing::{error, info, warn};
 use tts::VoiceTracker;
 
 pub struct AppState {
@@ -28,6 +30,7 @@ pub struct AppState {
     pub cs2: Arc<Cs2Client>,
     pub store: Arc<StateStore>,
     pub interactions: Arc<InteractionStore>,
+    pub delivery_gate: Arc<NewsDeliveryGate>,
     pub metrics: Arc<BotMetrics>,
     pub voice_tracker: Arc<VoiceTracker>,
 }
@@ -99,6 +102,35 @@ impl EventHandler for ComponentHandler {
         ));
     }
 
+    async fn guild_delete(
+        &self,
+        _ctx: serenity::all::Context,
+        incomplete: UnavailableGuild,
+        _full: Option<Guild>,
+    ) {
+        // Если unavailable == true, это временный сбой Discord - настройки сохраняем.
+        if incomplete.unavailable {
+            return;
+        }
+
+        match self.store.remove_guild(incomplete.id).await {
+            Ok(true) => {
+                info!(
+                    "Бот удалён с сервера {}: настройки удалены из state.json",
+                    incomplete.id
+                );
+            }
+            Ok(false) => {}
+            Err(e) => {
+                error!(
+                    "Не удалось удалить настройки сервера {} после выхода бота: {e}",
+                    incomplete.id
+                );
+            }
+        }
+        self.voice_tracker.remove(incomplete.id).await;
+    }
+
     async fn voice_state_update(
         &self,
         ctx: serenity::all::Context,
@@ -120,6 +152,7 @@ impl EventHandler for ComponentHandler {
             &self.cfg,
             &self.store,
             &self.voice_tracker,
+            None,
             msg.author.id,
             &msg.content,
             true,
@@ -202,12 +235,47 @@ pub fn build_framework(state: AppState) -> poise::Framework<AppState, BotError> 
         })
         .setup(|ctx, _ready, framework| {
             Box::pin(async move {
-                poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                // Отделяем готовность AppState от синхронизации slash-команд с Discord:
+                // при временном сбое Discord API бот всё равно инициализирует user_data и повторяет регистрацию.
+                let http = Arc::clone(&ctx.http);
+                let create_cmds =
+                    poise::builtins::create_application_commands(&framework.options().commands);
+
+                tokio::spawn(async move {
+                    const MAX_ATTEMPTS: usize = 5;
+                    for attempt in 1..=MAX_ATTEMPTS {
+                        match serenity::all::Command::set_global_commands(
+                            &http,
+                            create_cmds.clone(),
+                        )
+                        .await
+                        {
+                            Ok(registered) => {
+                                info!(
+                                    "Глобальные slash-команды зарегистрированы ({} шт.)",
+                                    registered.len()
+                                );
+                                return;
+                            }
+                            Err(e) => {
+                                if attempt < MAX_ATTEMPTS {
+                                    let delay = 1u64 << attempt;
+                                    warn!(
+                                        "Ошибка регистрации slash-команд (попытка {attempt}/{MAX_ATTEMPTS}): {e}. Повтор через {delay} сек."
+                                    );
+                                    sleep(Duration::from_secs(delay)).await;
+                                } else {
+                                    error!(
+                                        "Не удалось зарегистрировать глобальные slash-команды после {MAX_ATTEMPTS} попыток: {e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+
                 Ok(state)
             })
         })
         .build()
 }
-
-
-

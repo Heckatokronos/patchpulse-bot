@@ -1,18 +1,20 @@
-use crate::error::Result;
+use crate::error::{BotError, Result};
 use serde::{Deserialize, Serialize};
-use serenity::all::{ChannelId, GuildId, RoleId, UserId};
+use serenity::all::{ChannelId, GuildId, RoleId, ScheduledEventId, UserId};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::hash::Hash;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::sync::RwLock;
 use tracing::{error, warn};
 
 const MAX_HISTORY_ITEMS: usize = 150;
+const MAX_CLASH_PHASE_ENTRIES: usize = 64;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -45,6 +47,13 @@ impl<T: Eq + Hash + Clone> BoundedHistory<T> {
         }
     }
 
+    pub fn retain<F>(&mut self, f: F)
+    where
+        F: FnMut(&T) -> bool,
+    {
+        self.items.retain(f);
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
     }
@@ -55,6 +64,22 @@ pub enum LolNewsFilter {
     #[default]
     All,
     PatchAndDevOnly,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClashPhaseState {
+    #[serde(default)]
+    pub event_id: Option<ScheduledEventId>,
+    #[serde(default)]
+    pub text_announced: bool,
+    #[serde(default)]
+    pub reminded: bool,
+    #[serde(default)]
+    pub start_time_unix: i64,
+    #[serde(default)]
+    pub cup_title: String,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -82,9 +107,11 @@ pub struct GuildSettings {
     pub seen_clash_phases: BoundedHistory<i64>,
     #[serde(default)]
     pub reminded_clash_phases: BoundedHistory<i64>,
+    #[serde(default)]
+    pub clash_phases: HashMap<i64, ClashPhaseState>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct StateData {
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     seen_incidents: HashSet<String>,
@@ -101,13 +128,16 @@ struct StateData {
 pub struct StateStore {
     path: PathBuf,
     inner: RwLock<StateData>,
+    persist_blocked: AtomicBool,
 }
 
 impl StateStore {
     pub async fn load(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let mut data: StateData = match fs::read_to_string(&path).await {
-            Ok(raw) => match serde_json::from_str(&raw) {
+        let mut persist_blocked = false;
+
+        let mut data: StateData = match fs::read(&path).await {
+            Ok(raw_bytes) => match serde_json::from_slice(&raw_bytes) {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     let ts = SystemTime::now()
@@ -118,14 +148,16 @@ impl StateStore {
                     backup_os.push(format!(".corrupt.{ts}"));
                     let backup_path = PathBuf::from(backup_os);
                     error!(
-                        "Повреждён файл состояния {} ({e}). Сохраняем резервную копию в {}",
+                        "Повреждён файл состояния {} ({e}). Сохраняем исходные байты в {}",
                         path.display(),
                         backup_path.display()
                     );
-                    if let Err(copy_err) = fs::copy(&path, &backup_path).await {
+                    if let Err(write_err) = fs::write(&backup_path, &raw_bytes).await {
                         error!(
-                            "Не удалось сохранить резервную копию повреждённого состояния: {copy_err}"
+                            "Не удалось сохранить резервную копию повреждённого состояния ({write_err}) - запись в {} заблокирована до восстановления",
+                            path.display()
                         );
+                        persist_blocked = true;
                     }
                     StateData::default()
                 }
@@ -133,9 +165,10 @@ impl StateStore {
             Err(e) if e.kind() == ErrorKind::NotFound => StateData::default(),
             Err(e) => {
                 error!(
-                    "Не удалось прочитать файл состояния {}: {e}",
+                    "Не удалось прочитать файл состояния {} ({e}) - запись заблокирована для защиты исходного файла",
                     path.display()
                 );
+                persist_blocked = true;
                 StateData::default()
             }
         };
@@ -144,7 +177,7 @@ impl StateStore {
         let legacy_incidents = std::mem::take(&mut data.seen_incidents);
         let legacy_clash = std::mem::take(&mut data.seen_clash_phases);
 
-        let migrated =
+        let mut migrated =
             !legacy_news.is_empty() || !legacy_incidents.is_empty() || !legacy_clash.is_empty();
         if migrated {
             for settings in data.guilds.values_mut() {
@@ -158,12 +191,31 @@ impl StateStore {
             }
         }
 
+        // Мигрируем legacy seen_clash_phases / reminded_clash_phases в clash_phases
+        for settings in data.guilds.values_mut() {
+            for &phase_id in &settings.seen_clash_phases.items {
+                let entry = settings.clash_phases.entry(phase_id).or_default();
+                if !entry.text_announced {
+                    entry.text_announced = true;
+                    migrated = true;
+                }
+            }
+            for &phase_id in &settings.reminded_clash_phases.items {
+                let entry = settings.clash_phases.entry(phase_id).or_default();
+                if !entry.reminded {
+                    entry.reminded = true;
+                    migrated = true;
+                }
+            }
+        }
+
         let store = Self {
             path,
             inner: RwLock::new(data),
+            persist_blocked: AtomicBool::new(persist_blocked),
         };
 
-        if migrated {
+        if migrated && !persist_blocked {
             let guard = store.inner.read().await;
             if let Err(e) = store.persist(&guard).await {
                 warn!("Не удалось сохранить state.json после миграции legacy-полей: {e}");
@@ -173,10 +225,25 @@ impl StateStore {
         store
     }
 
-    pub async fn set_user_voice(&self, user_id: UserId, voice_id: String) -> Result<()> {
+    /// Транзакционная запись: сначала готовит копию и атомарно записывает на диск,
+    /// и только после успеха обновляет состояние в памяти.
+    async fn mutate_and_persist<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut StateData) -> R,
+    {
         let mut guard = self.inner.write().await;
-        guard.user_voices.insert(user_id, voice_id);
-        self.persist(&guard).await
+        let mut next = guard.clone();
+        let result = f(&mut next);
+        self.persist(&next).await?;
+        *guard = next;
+        Ok(result)
+    }
+
+    pub async fn set_user_voice(&self, user_id: UserId, voice_id: String) -> Result<()> {
+        self.mutate_and_persist(|data| {
+            data.user_voices.insert(user_id, voice_id);
+        })
+        .await
     }
 
     pub async fn get_user_voice(&self, user_id: UserId) -> String {
@@ -193,12 +260,21 @@ impl StateStore {
     where
         F: FnOnce(&mut GuildSettings),
     {
-        let mut guard = self.inner.write().await;
-        let entry = guard.guilds.entry(guild_id).or_default();
-        f(entry);
-        let updated = entry.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        self.mutate_and_persist(|data| {
+            let entry = data.guilds.entry(guild_id).or_default();
+            f(entry);
+            entry.clone()
+        })
+        .await
+    }
+
+    pub async fn remove_guild(&self, guild_id: GuildId) -> Result<bool> {
+        let exists = self.inner.read().await.guilds.contains_key(&guild_id);
+        if !exists {
+            return Ok(false);
+        }
+        self.mutate_and_persist(|data| data.guilds.remove(&guild_id).is_some())
+            .await
     }
 
     pub async fn guild_settings(&self, guild_id: GuildId) -> Option<GuildSettings> {
@@ -220,14 +296,70 @@ impl StateStore {
     }
 
     pub async fn mark_incident_seen(&self, guild_id: GuildId, key: String) -> Result<()> {
-        let mut guard = self.inner.write().await;
-        guard
+        self.mutate_and_persist(|data| {
+            data.guilds
+                .entry(guild_id)
+                .or_default()
+                .seen_incidents
+                .insert(key);
+        })
+        .await
+    }
+
+    pub async fn clash_phase_state(
+        &self,
+        guild_id: GuildId,
+        phase_id: i64,
+    ) -> Option<ClashPhaseState> {
+        self.inner
+            .read()
+            .await
             .guilds
-            .entry(guild_id)
-            .or_default()
-            .seen_incidents
-            .insert(key);
-        self.persist(&guard).await
+            .get(&guild_id)
+            .and_then(|g| g.clash_phases.get(&phase_id).cloned())
+    }
+
+    pub async fn update_clash_phase_state<F>(
+        &self,
+        guild_id: GuildId,
+        phase_id: i64,
+        f: F,
+    ) -> Result<ClashPhaseState>
+    where
+        F: FnOnce(&mut ClashPhaseState),
+    {
+        self.mutate_and_persist(|data| {
+            let guild = data.guilds.entry(guild_id).or_default();
+            let state = guild.clash_phases.entry(phase_id).or_default();
+            f(state);
+            let snapshot = state.clone();
+
+            if snapshot.text_announced {
+                guild.seen_clash_phases.insert(phase_id);
+            }
+            if snapshot.reminded {
+                guild.reminded_clash_phases.insert(phase_id);
+            }
+
+            // Ограничиваем размер карты clash_phases, удаляя самые старые записи
+            if guild.clash_phases.len() > MAX_CLASH_PHASE_ENTRIES {
+                let mut by_time: Vec<(i64, i64)> = guild
+                    .clash_phases
+                    .iter()
+                    .map(|(&id, st)| (id, st.start_time_unix))
+                    .collect();
+                by_time.sort_by_key(|&(_, ts)| ts);
+                let to_remove = guild.clash_phases.len() - MAX_CLASH_PHASE_ENTRIES;
+                for (old_id, _) in by_time.into_iter().take(to_remove) {
+                    if old_id != phase_id {
+                        guild.clash_phases.remove(&old_id);
+                    }
+                }
+            }
+
+            snapshot
+        })
+        .await
     }
 
     pub async fn is_clash_seen(&self, guild_id: GuildId, phase_id: i64) -> bool {
@@ -236,19 +368,22 @@ impl StateStore {
             .await
             .guilds
             .get(&guild_id)
-            .map(|g| g.seen_clash_phases.contains(&phase_id))
+            .map(|g| {
+                g.seen_clash_phases.contains(&phase_id)
+                    || g.clash_phases
+                        .get(&phase_id)
+                        .is_some_and(|st| st.text_announced)
+            })
             .unwrap_or(false)
     }
 
     pub async fn mark_clash_seen(&self, guild_id: GuildId, phase_id: i64) -> Result<()> {
-        let mut guard = self.inner.write().await;
-        guard
-            .guilds
-            .entry(guild_id)
-            .or_default()
-            .seen_clash_phases
-            .insert(phase_id);
-        self.persist(&guard).await
+        self.mutate_and_persist(|data| {
+            let guild = data.guilds.entry(guild_id).or_default();
+            guild.seen_clash_phases.insert(phase_id);
+            guild.clash_phases.entry(phase_id).or_default().text_announced = true;
+        })
+        .await
     }
 
     pub async fn is_clash_reminded(&self, guild_id: GuildId, phase_id: i64) -> bool {
@@ -257,19 +392,22 @@ impl StateStore {
             .await
             .guilds
             .get(&guild_id)
-            .map(|g| g.reminded_clash_phases.contains(&phase_id))
+            .map(|g| {
+                g.reminded_clash_phases.contains(&phase_id)
+                    || g.clash_phases
+                        .get(&phase_id)
+                        .is_some_and(|st| st.reminded)
+            })
             .unwrap_or(false)
     }
 
     pub async fn mark_clash_reminded(&self, guild_id: GuildId, phase_id: i64) -> Result<()> {
-        let mut guard = self.inner.write().await;
-        guard
-            .guilds
-            .entry(guild_id)
-            .or_default()
-            .reminded_clash_phases
-            .insert(phase_id);
-        self.persist(&guard).await
+        self.mutate_and_persist(|data| {
+            let guild = data.guilds.entry(guild_id).or_default();
+            guild.reminded_clash_phases.insert(phase_id);
+            guild.clash_phases.entry(phase_id).or_default().reminded = true;
+        })
+        .await
     }
 
     pub async fn is_news_seen(&self, guild_id: GuildId, url: &str) -> bool {
@@ -283,22 +421,35 @@ impl StateStore {
     }
 
     pub async fn mark_news_seen(&self, guild_id: GuildId, url: String) -> Result<()> {
-        let mut guard = self.inner.write().await;
-        guard
-            .guilds
-            .entry(guild_id)
-            .or_default()
-            .seen_news
-            .insert(url);
-        self.persist(&guard).await
+        self.mutate_and_persist(|data| {
+            data.guilds
+                .entry(guild_id)
+                .or_default()
+                .seen_news
+                .insert(url);
+        })
+        .await
     }
 
     pub async fn clear_seen_news(&self, guild_id: GuildId) -> Result<()> {
-        let mut guard = self.inner.write().await;
-        if let Some(entry) = guard.guilds.get_mut(&guild_id) {
-            entry.seen_news.clear();
-        }
-        self.persist(&guard).await
+        self.mutate_and_persist(|data| {
+            if let Some(entry) = data.guilds.get_mut(&guild_id) {
+                entry.seen_news.clear();
+            }
+        })
+        .await
+    }
+
+    pub async fn clear_seen_news_matching<F>(&self, guild_id: GuildId, mut should_clear: F) -> Result<()>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.mutate_and_persist(|data| {
+            if let Some(entry) = data.guilds.get_mut(&guild_id) {
+                entry.seen_news.retain(|url| !should_clear(url));
+            }
+        })
+        .await
     }
 
     pub async fn file_size_bytes(&self) -> u64 {
@@ -309,6 +460,13 @@ impl StateStore {
     }
 
     async fn persist(&self, data: &StateData) -> Result<()> {
+        if self.persist_blocked.load(Ordering::Acquire) {
+            return Err(BotError::Io(std::io::Error::other(format!(
+                "Запись в {} заблокирована из-за ошибки чтения исходного файла состояния",
+                self.path.display()
+            ))));
+        }
+
         let json = serde_json::to_string_pretty(data)?;
         let mut tmp_os = OsString::from(self.path.as_os_str());
         tmp_os.push(".tmp");
@@ -361,6 +519,9 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir).await;
-        assert!(found_backup, "Должна создаться резервная копия повреждённого state.json");
+        assert!(
+            found_backup,
+            "Должна создаться резервная копия повреждённого state.json"
+        );
     }
 }
