@@ -737,7 +737,7 @@ async fn build_audio_input(
             Err(_) => {
                 if attempt == 0 {
                     tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-                    attempt_voice = fallback_voice;
+                    // При сетевом таймауте повторяем тем же голосом, не меняя пол/голос пользователя
                     if !attempt_text.ends_with(['.', '!', '?']) {
                         attempt_text.push('.');
                     }
@@ -757,7 +757,6 @@ async fn build_audio_input(
                         Ok(Ok(_)) => {
                             if attempt == 0 {
                                 tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-                                attempt_voice = fallback_voice;
                                 continue;
                             }
                             return Err(BotError::Voice("Пустой аудиопоток от edge-tts.".into()));
@@ -765,7 +764,6 @@ async fn build_audio_input(
                         Ok(Err(e)) => {
                             if attempt == 0 {
                                 tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-                                attempt_voice = fallback_voice;
                                 continue;
                             }
                             return Err(BotError::Voice(format!("Ошибка чтения потока TTS: {e}")));
@@ -773,7 +771,6 @@ async fn build_audio_input(
                         Err(_) => {
                             if attempt == 0 {
                                 tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-                                attempt_voice = fallback_voice;
                                 continue;
                             }
                             return Err(BotError::Voice(
@@ -861,7 +858,9 @@ async fn build_audio_input(
                         || err.to_lowercase().contains("timed out"))
                 {
                     tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-                    attempt_voice = fallback_voice;
+                    if err.contains("NoAudioReceived") {
+                        attempt_voice = fallback_voice;
+                    }
                     if !attempt_text.ends_with(['.', '!', '?']) {
                         attempt_text.push('.');
                     }
@@ -871,7 +870,6 @@ async fn build_audio_input(
             }
             Err(err) if err.is_timeout() && attempt == 0 => {
                 tokio::time::sleep(Duration::from_millis(TTS_RETRY_DELAY_MS)).await;
-                attempt_voice = fallback_voice;
                 if !attempt_text.ends_with(['.', '!', '?']) {
                     attempt_text.push('.');
                 }

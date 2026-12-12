@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import inspect
 import json
 import logging
 import re
@@ -7,6 +8,11 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import edge_tts
+
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -16,6 +22,8 @@ logging.basicConfig(
 logger = logging.getLogger("edge-tts-daemon")
 
 LOOP = asyncio.new_event_loop()
+SHARED_CONNECTOR = None
+SUPPORTS_CONNECTOR = "connector" in inspect.signature(edge_tts.Communicate.__init__).parameters
 
 FALLBACK_VOICE = {
     "ru-RU-DmitryNeural": "ru-RU-SvetlanaNeural",
@@ -26,15 +34,23 @@ FALLBACK_VOICE = {
 
 FIRST_SEGMENT_MAX_CHARS = 100
 MAX_SEGMENT_CHARS = 180
-CHUNK_IDLE_TIMEOUT_SECS = 10.0
+FIRST_CHUNK_TIMEOUT_SECS = 4.0
+CHUNK_IDLE_TIMEOUT_SECS = 8.0
+MAX_CONCURRENT_SEGMENTS = 3
 
 # Сокращения, после которых точка не является концом предложения
-ABBREV_RE = re.compile(r"\b(т\.д|т\.п|т\.е|т\.к|и т\.д|и т\.п|др|пр|г|гг|ул|д|стр|руб|коп)\.", re.IGNORECASE)
+ABBREV_RE = re.compile(
+    r"\b(т\.д|т\.п|т\.е|т\.к|и т\.д|и т\.п|др|пр|г|гг|ул|д|стр|руб|коп)\.",
+    re.IGNORECASE,
+)
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 
 
 def _run_loop():
+    global SHARED_CONNECTOR
     asyncio.set_event_loop(LOOP)
+    if aiohttp is not None and SUPPORTS_CONNECTOR:
+        SHARED_CONNECTOR = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
     LOOP.run_forever()
 
 
@@ -71,7 +87,11 @@ def split_segments(raw_text: str, max_chars: int = MAX_SEGMENT_CHARS) -> list[st
     for line in lines:
         # Временно защищаем точки в сокращениях, чтобы не резать внутри "т.д."
         protected = ABBREV_RE.sub(lambda m: m.group(0).replace(".", "\uE000"), line)
-        parts = [p.replace("\uE000", ".").strip() for p in SENTENCE_SPLIT_RE.split(protected) if p.strip()]
+        parts = [
+            p.replace("\uE000", ".").strip()
+            for p in SENTENCE_SPLIT_RE.split(protected)
+            if p.strip()
+        ]
         raw_sentences.extend(parts)
 
     segments: list[str] = []
@@ -122,14 +142,19 @@ def split_segments(raw_text: str, max_chars: int = MAX_SEGMENT_CHARS) -> list[st
 
 
 async def _synth_segment_bytes(text: str, voice: str, rate: str) -> bytes:
-    """Синтезирует один короткий сегмент полностью в память с per-chunk idle timeout."""
-    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+    """Синтезирует один короткий сегмент в память с быстрым таймаутом на первый чанк."""
+    kwargs = {"text": text, "voice": voice, "rate": rate}
+    if SHARED_CONNECTOR is not None and SUPPORTS_CONNECTOR:
+        kwargs["connector"] = SHARED_CONNECTOR
+
+    communicate = edge_tts.Communicate(**kwargs)
     stream = communicate.stream()
     out = bytearray()
 
     while True:
+        timeout = FIRST_CHUNK_TIMEOUT_SECS if not out else CHUNK_IDLE_TIMEOUT_SECS
         try:
-            chunk = await asyncio.wait_for(stream.__anext__(), timeout=CHUNK_IDLE_TIMEOUT_SECS)
+            chunk = await asyncio.wait_for(stream.__anext__(), timeout=timeout)
         except StopAsyncIteration:
             break
         if chunk["type"] == "audio":
@@ -140,6 +165,48 @@ async def _synth_segment_bytes(text: str, voice: str, rate: str) -> bytes:
     return bytes(out)
 
 
+def _is_no_audio_error(err: Exception) -> bool:
+    return "NoAudioReceived" in type(err).__name__ or "NoAudioReceived" in str(err)
+
+
+async def _synth_segment_with_retries(
+    idx: int,
+    total: int,
+    segment: str,
+    voice: str,
+    rate: str,
+    sem: asyncio.Semaphore,
+    cancel_event: asyncio.Event,
+) -> bytes:
+    """Повторяет сегмент до 3 раз ТЕМ ЖЕ голосом (быстрый ретрай при зависании WS)."""
+    cleaned = _clean_punctuation_for_retry(segment) or segment
+    attempts = [segment, segment, cleaned]
+    last_err: Exception | None = None
+
+    async with sem:
+        for attempt_num, candidate_text in enumerate(attempts, start=1):
+            if cancel_event.is_set():
+                raise asyncio.CancelledError()
+            try:
+                return await _synth_segment_bytes(candidate_text, voice, rate)
+            except Exception as err:
+                last_err = err
+                logger.warning(
+                    "TTS segment %d/%d attempt %d/3 failed for voice=%s (len=%d): %s",
+                    idx + 1,
+                    total,
+                    attempt_num,
+                    voice,
+                    len(candidate_text),
+                    type(err).__name__,
+                )
+                if attempt_num < len(attempts):
+                    await asyncio.sleep(0.1 * attempt_num)
+
+    assert last_err is not None
+    raise last_err
+
+
 async def stream_segments_to_queue(
     segments: list[str],
     voice: str,
@@ -148,60 +215,69 @@ async def stream_segments_to_queue(
     cancel_event: asyncio.Event,
 ):
     """
-    Посегментный синтез:
-    - Первый сегмент быстро отдаёт аудио в очередь (низкий TTFB).
-    - При сбое сегмента сначала повторяем ТЕМ ЖЕ голосом с очищенной пунктуацией.
-    - Переключение на парный голос допустимо ТОЛЬКО до отправки первого байта (idx == 0),
-      чтобы никогда не склеивать два разных голоса в одном сообщении.
+    Параллельный prefetch сегментов с отдачей строго по порядку:
+    - Все сегменты стартуют сразу (до MAX_CONCURRENT_SEGMENTS одновременно), поэтому пока играет
+      1-й сегмент, остальные уже синтезированы в памяти и пауз между строками нет.
+    - Никогда не переключает голос посреди сообщения; парный голос используется только если
+      1-й сегмент 3 раза подряд получил NoAudioReceived до начала отправки байтов.
     """
-    active_voice = voice
+    sem = asyncio.Semaphore(MAX_CONCURRENT_SEGMENTS)
+    tasks = [
+        asyncio.create_task(
+            _synth_segment_with_retries(idx, len(segments), seg, voice, rate, sem, cancel_event)
+        )
+        for idx, seg in enumerate(segments)
+    ]
     any_audio_sent = False
 
     try:
-        for idx, segment in enumerate(segments):
+        for idx, task in enumerate(tasks):
             if cancel_event.is_set():
-                return
+                break
 
             try:
-                audio = await _synth_segment_bytes(segment, active_voice, rate)
-            except Exception as first_err:
-                logger.warning(
-                    "TTS segment %d/%d failed for voice=%s (len=%d): %s",
-                    idx + 1,
-                    len(segments),
-                    active_voice,
-                    len(segment),
-                    type(first_err).__name__,
-                )
-                await asyncio.sleep(0.1)
-                cleaned = _clean_punctuation_for_retry(segment) or segment
-                try:
-                    audio = await _synth_segment_bytes(cleaned, active_voice, rate)
-                except Exception as retry_err:
-                    alt_voice = FALLBACK_VOICE.get(active_voice)
-                    if not any_audio_sent and alt_voice:
-                        logger.warning(
-                            "TTS retry failed for voice=%s, falling back to %s before stream start: %s",
-                            active_voice,
-                            alt_voice,
-                            type(retry_err).__name__,
+                audio = await task
+            except Exception as err:
+                alt_voice = FALLBACK_VOICE.get(voice)
+                # Парный голос допускается только до начала воспроизведения и только при NoAudioReceived
+                if idx == 0 and not any_audio_sent and alt_voice and _is_no_audio_error(err):
+                    logger.warning(
+                        "TTS voice=%s rejected text with NoAudioReceived, falling back to %s before stream start",
+                        voice,
+                        alt_voice,
+                    )
+                    for pending in tasks[1:]:
+                        pending.cancel()
+                    # Перезапускаем все сегменты парным голосом параллельно, чтобы голос был единым
+                    fallback_tasks = [
+                        asyncio.create_task(
+                            _synth_segment_with_retries(
+                                j, len(segments), seg, alt_voice, rate, sem, cancel_event
+                            )
                         )
-                        active_voice = alt_voice
-                        audio = await _synth_segment_bytes(cleaned, active_voice, rate)
-                    else:
-                        raise retry_err
-
-            if cancel_event.is_set():
-                return
+                        for j, seg in enumerate(segments)
+                    ]
+                    for ftask in fallback_tasks:
+                        if cancel_event.is_set():
+                            break
+                        faudio = await ftask
+                        any_audio_sent = True
+                        await q.put(faudio)
+                    await q.put(None)
+                    return
+                raise err
 
             any_audio_sent = True
             await q.put(audio)
 
         await q.put(None)
     except Exception as err:
+        for pending in tasks:
+            if not pending.done():
+                pending.cancel()
         logger.error(
             "TTS stream aborted (voice=%s, sent_any=%s): %s",
-            active_voice,
+            voice,
             any_audio_sent,
             type(err).__name__,
         )
@@ -247,13 +323,15 @@ class Handler(BaseHTTPRequestHandler):
             async def _init_queue():
                 return asyncio.Queue(), asyncio.Event()
 
-            q, cancel_event = asyncio.run_coroutine_threadsafe(_init_queue(), LOOP).result(timeout=5.0)
+            q, cancel_event = asyncio.run_coroutine_threadsafe(_init_queue(), LOOP).result(
+                timeout=5.0
+            )
             asyncio.run_coroutine_threadsafe(
                 stream_segments_to_queue(segments, voice, rate, q, cancel_event),
                 LOOP,
             )
 
-            first = asyncio.run_coroutine_threadsafe(q.get(), LOOP).result(timeout=26.0)
+            first = asyncio.run_coroutine_threadsafe(q.get(), LOOP).result(timeout=20.0)
             if isinstance(first, Exception):
                 raise first
 
@@ -273,7 +351,7 @@ class Handler(BaseHTTPRequestHandler):
             if first is not None:
                 write_chunk(first)
                 while True:
-                    item = asyncio.run_coroutine_threadsafe(q.get(), LOOP).result(timeout=25.0)
+                    item = asyncio.run_coroutine_threadsafe(q.get(), LOOP).result(timeout=20.0)
                     if item is None:
                         break
                     if isinstance(item, Exception):
