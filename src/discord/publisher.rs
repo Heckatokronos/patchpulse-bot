@@ -1,14 +1,16 @@
+use super::components_v2::{
+    action_row, button_action, button_link, container, media_gallery, section,
+    send_v2_channel_message, separator, text_display, V2ButtonStyle,
+};
 use super::interactions::{InteractionStore, READ_ARTICLE_PREFIX};
 use crate::error::{BotError, Result};
-use crate::models::{AlertSeverity, ClashPhaseEvent, Game, NewsArticle, StatusAlert};
+use crate::models::{AlertSeverity, ClashPhaseEvent, Game, NewsArticle, NewsCategory, StatusAlert};
 use crate::providers::text::truncate_with_ellipsis;
 use crate::storage::{GuildSettings, LolNewsFilter, StateStore};
-use chrono::Duration;
+use chrono::{Duration, Utc};
 use serenity::all::{
-    AutoArchiveDuration, ButtonStyle, ChannelId, CreateActionRow, CreateAllowedMentions,
-    CreateButton, CreateEmbed, CreateEmbedFooter, CreateMessage, CreateScheduledEvent,
-    CreateThread, EditScheduledEvent, GuildId, Http, ScheduledEventId, ScheduledEventType,
-    Timestamp,
+    AutoArchiveDuration, ChannelId, CreateScheduledEvent, CreateThread, EditScheduledEvent,
+    GuildId, Http, RoleId, ScheduledEventId, ScheduledEventType, Timestamp,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -62,40 +64,63 @@ impl<'a> DiscordPublisher<'a> {
     }
 
     pub async fn publish_status(&self, channel: ChannelId, alert: &StatusAlert) -> Result<()> {
-        let (label, color) = match alert.severity {
-            AlertSeverity::Incident => ("Инцидент", 0xED4245),
-            AlertSeverity::Maintenance => ("Техработы", 0xFEE75C),
+        let (badge, color) = match alert.severity {
+            AlertSeverity::Incident => ("🔴 Инцидент", 0xED4245),
+            AlertSeverity::Maintenance => ("🛠️ Техработы", 0xFEE75C),
+        };
+        let now_unix = Utc::now().timestamp();
+        let title = truncate_with_ellipsis(&alert.title, 200);
+        let desc = if alert.description.trim().is_empty() {
+            "Подробности доступны на странице статуса Riot Games.".to_string()
+        } else {
+            truncate_with_ellipsis(&alert.description, 3000)
         };
 
-        let embed = CreateEmbed::new()
-            .title(truncate_with_ellipsis(
-                &format!("[{label}] {}", alert.title),
-                256,
-            ))
-            .description(truncate_with_ellipsis(&alert.description, 4096))
-            .url(&alert.status_url)
-            .color(color)
-            .footer(CreateEmbedFooter::new("League of Legends • Статус серверов"));
+        let header = if alert.status_url.starts_with("http://")
+            || alert.status_url.starts_with("https://")
+        {
+            section(
+                vec![text_display(format!("-# {badge} • League of Legends\n### {title}"))],
+                button_link(&alert.status_url, "Статус Riot"),
+            )
+        } else {
+            text_display(format!("-# {badge} • League of Legends\n### {title}"))
+        };
 
-        channel
-            .send_message(self.http, CreateMessage::new().embed(embed))
-            .await?;
+        let card = container(
+            color,
+            vec![
+                header,
+                separator(true, 1),
+                text_display(desc),
+                text_display(format!(
+                    "-# League of Legends • Статус серверов • <t:{now_unix}:R>"
+                )),
+            ],
+        );
+
+        send_v2_channel_message(self.http, channel, vec![card], &[]).await?;
         Ok(())
     }
 
     pub async fn publish_riot_key_alert(&self, channel: ChannelId) -> Result<()> {
-        let embed = CreateEmbed::new()
-            .title("⚠️ Внимание: истёк или отклоняется Riot API Key")
-            .description(
-                "Riot API вернул ошибку **401/403 Forbidden**.\n\
-                Проверка расписания Clash и ротации чемпионов временно недоступна, пока ключ `RIOT_API_KEY` в `.env` на сервере не будет обновлён.",
-            )
-            .color(0xED4245)
-            .footer(CreateEmbedFooter::new("PatchPulse • Системное уведомление"));
+        let now_unix = Utc::now().timestamp();
+        let card = container(
+            0xED4245,
+            vec![
+                text_display(
+                    "-# Системное уведомление • PatchPulse\n### ⚠️ Истёк или отклоняется Riot API Key",
+                ),
+                separator(true, 1),
+                text_display(
+                    "Riot API вернул ошибку **401/403 Forbidden**.\n\
+                    Проверка расписания Clash, статуса серверов и ротации чемпионов временно недоступна, пока ключ `RIOT_API_KEY` в `.env` на сервере не будет обновлён.",
+                ),
+                text_display(format!("-# Зафиксировано <t:{now_unix}:R>")),
+            ],
+        );
 
-        channel
-            .send_message(self.http, CreateMessage::new().embed(embed))
-            .await?;
+        send_v2_channel_message(self.http, channel, vec![card], &[]).await?;
         Ok(())
     }
 
@@ -171,24 +196,33 @@ impl<'a> DiscordPublisher<'a> {
     pub async fn send_clash_announcement(
         &self,
         text_channel: ChannelId,
-        clash_role: Option<serenity::all::RoleId>,
+        clash_role: Option<RoleId>,
         event: &ClashPhaseEvent,
     ) -> Result<()> {
         let description = Self::format_clash_description(event);
-        let embed = CreateEmbed::new()
-            .title(truncate_with_ellipsis(&format!("🏆 {}", event.cup_title), 256))
-            .description(description)
-            .color(0x0AC8B9)
-            .footer(CreateEmbedFooter::new("League of Legends • Турнир Clash"));
+        let title = truncate_with_ellipsis(&event.cup_title, 200);
 
-        let mut msg = CreateMessage::new().embed(embed);
+        let card = container(
+            0x0AC8B9,
+            vec![
+                text_display(format!(
+                    "-# League of Legends • Турнир Clash\n## 🏆 {title}"
+                )),
+                separator(true, 1),
+                text_display(description),
+                text_display("-# Собрать команду по ролям: `/clash_lfg`"),
+            ],
+        );
+
+        let mut components = Vec::new();
+        let mut allowed_roles = Vec::new();
         if let Some(role_id) = clash_role {
-            msg = msg
-                .content(format!("<@&{role_id}>"))
-                .allowed_mentions(CreateAllowedMentions::new().roles([role_id]));
+            components.push(text_display(format!("<@&{role_id}>")));
+            allowed_roles.push(role_id);
         }
+        components.push(card);
 
-        text_channel.send_message(self.http, msg).await?;
+        send_v2_channel_message(self.http, text_channel, components, &allowed_roles).await?;
         Ok(())
     }
 
@@ -366,28 +400,30 @@ impl<'a> DiscordPublisher<'a> {
         };
 
         let start_unix = event.start_time.timestamp();
-        let embed = CreateEmbed::new()
-            .title(truncate_with_ellipsis(
-                &format!("⏰ Скоро старт: {}", event.cup_title),
-                256,
-            ))
-            .description(format!(
-                "Не забудьте подтвердить составы и зайти в лобби!\n\
-                **Начало матчей:** <t:{start_unix}:F> (<t:{start_unix}:R>)"
-            ))
-            .color(0xFEE75C)
-            .footer(CreateEmbedFooter::new(
-                "League of Legends • Напоминание Clash",
-            ));
+        let title = truncate_with_ellipsis(&event.cup_title, 200);
+        let card = container(
+            0xFEE75C,
+            vec![
+                text_display(format!(
+                    "-# League of Legends • Напоминание Clash\n## ⏰ Скоро старт: {title}"
+                )),
+                separator(true, 1),
+                text_display(format!(
+                    "Не забудьте подтвердить составы и зайти в лобби!\n\
+                    **Начало матчей:** <t:{start_unix}:F> (<t:{start_unix}:R>)"
+                )),
+            ],
+        );
 
-        let mut msg = CreateMessage::new().embed(embed);
+        let mut components = Vec::new();
+        let mut allowed_roles = Vec::new();
         if let Some(role_id) = settings.clash_role {
-            msg = msg
-                .content(format!("<@&{role_id}>"))
-                .allowed_mentions(CreateAllowedMentions::new().roles([role_id]));
+            components.push(text_display(format!("<@&{role_id}>")));
+            allowed_roles.push(role_id);
         }
+        components.push(card);
 
-        text_channel.send_message(self.http, msg).await?;
+        send_v2_channel_message(self.http, text_channel, components, &allowed_roles).await?;
         Ok(())
     }
 
@@ -397,7 +433,7 @@ impl<'a> DiscordPublisher<'a> {
         article: &NewsArticle,
         interactions: &InteractionStore,
     ) -> Result<()> {
-        let (target_channel, color, footer_text) = match article.game {
+        let (target_channel, color, game_label) = match article.game {
             Game::LeagueOfLegends => (settings.lol_channel, 0xC89B3C, "League of Legends"),
             Game::Deadlock => (settings.deadlock_channel, 0xE05A2B, "Deadlock • Valve"),
             Game::CounterStrike2 => (settings.cs2_channel, 0xDE9B35, "Counter-Strike 2 • Valve"),
@@ -407,45 +443,68 @@ impl<'a> DiscordPublisher<'a> {
             return Ok(());
         };
 
-        let mut embed = CreateEmbed::new()
-            .title(truncate_with_ellipsis(&article.title, 256))
-            .description(truncate_with_ellipsis(&article.description, 4096))
-            .url(&article.url)
-            .color(color)
-            .footer(CreateEmbedFooter::new(footer_text));
+        let category_badge = match article.category {
+            NewsCategory::PatchNotes => "📌 Патчноут",
+            NewsCategory::DevBlog => "🛠️ Разработка",
+            NewsCategory::General => "📰 Новости",
+        };
 
+        let title = truncate_with_ellipsis(&article.title, 220);
+        let body = if article.description.trim().is_empty() {
+            "Подробности доступны по ссылке ниже.".to_string()
+        } else {
+            truncate_with_ellipsis(&article.description, 2600)
+        };
+
+        let mut card_children = Vec::new();
         if let Some(img) = &article.image_url {
-            embed = embed.image(img);
-        }
-
-        let mut msg = CreateMessage::new().embed(embed);
-        if article.category.is_major_patch() {
-            if let Some(role_id) = settings.patch_role {
-                msg = msg
-                    .content(format!("<@&{role_id}>"))
-                    .allowed_mentions(CreateAllowedMentions::new().roles([role_id]));
+            if img.starts_with("http://") || img.starts_with("https://") {
+                card_children.push(media_gallery(vec![img.clone()]));
             }
         }
+
+        card_children.push(text_display(format!(
+            "-# {game_label} • {category_badge}\n## {title}"
+        )));
+        card_children.push(separator(true, 1));
+        card_children.push(text_display(body));
 
         let mut buttons = Vec::new();
         if article.full_description.chars().count() > article.description.chars().count() + 40 {
             let article_id = interactions
-                .put_article(article.title.clone(), article.full_description.clone())
+                .put_article_with_url(
+                    article.title.clone(),
+                    article.full_description.clone(),
+                    Some(article.url.clone()),
+                )
                 .await;
-            buttons.push(
-                CreateButton::new(format!("{READ_ARTICLE_PREFIX}{article_id}"))
-                    .label("Подробнее")
-                    .style(ButtonStyle::Secondary),
-            );
+            buttons.push(button_action(
+                &format!("{READ_ARTICLE_PREFIX}{article_id}"),
+                "📖 Подробнее",
+                V2ButtonStyle::Secondary,
+            ));
         }
         if article.url.starts_with("http://") || article.url.starts_with("https://") {
-            buttons.push(CreateButton::new_link(&article.url).label("Открыть оригинал"));
+            buttons.push(button_link(&article.url, "Открыть оригинал"));
         }
         if !buttons.is_empty() {
-            msg = msg.components(vec![CreateActionRow::Buttons(buttons)]);
+            card_children.push(separator(true, 1));
+            card_children.push(action_row(buttons));
         }
 
-        let sent_msg = channel.send_message(self.http, msg).await?;
+        let card = container(color, card_children);
+        let mut components = Vec::new();
+        let mut allowed_roles = Vec::new();
+        if article.category.is_major_patch() {
+            if let Some(role_id) = settings.patch_role {
+                components.push(text_display(format!("<@&{role_id}>")));
+                allowed_roles.push(role_id);
+            }
+        }
+        components.push(card);
+
+        let sent_msg =
+            send_v2_channel_message(self.http, channel, components, &allowed_roles).await?;
 
         if settings.auto_threads && article.category.is_major_patch() {
             let thread_name: String = format!("Обсуждение: {}", article.title)

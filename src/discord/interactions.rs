@@ -1,5 +1,14 @@
+use super::commands::diagnostics::{build_health_v2_components, build_status_v2_components};
+use super::components_v2::{
+    action_row, button_action, button_link, container, respond_v2_message, respond_v2_update,
+    section, separator, text_display, V2ButtonStyle,
+};
 use crate::error::Result;
+use crate::models::BotMetrics;
+use crate::providers::riot::RiotClient;
 use crate::providers::text::truncate_with_ellipsis;
+use crate::storage::StateStore;
+use serde_json::Value;
 use serenity::all::{
     ButtonStyle, ComponentInteraction, Context, CreateActionRow, CreateButton, CreateEmbed,
     CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage, MessageId,
@@ -13,9 +22,24 @@ pub const READ_ARTICLE_PREFIX: &str = "pp_read:";
 pub const LFG_PREFIX: &str = "pp_lfg:";
 pub const LFG_ACTION_LEAVE: &str = "leave";
 pub const LFG_TITLE_PREFIX: &str = "⚔️ Сбор команды на Clash: ";
+pub const REFRESH_STATUS_ID: &str = "pp_refresh:status";
+pub const REFRESH_HEALTH_ID: &str = "pp_refresh:health";
 
 const MAX_FULL_ARTICLES: usize = 100;
 const MAX_LFG_MESSAGES: usize = 200;
+
+#[derive(Clone)]
+pub struct CachedArticle {
+    pub title: String,
+    pub full_text: String,
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct LfgCardState {
+    pub title: String,
+    pub slots: HashMap<ClashRole, UserId>,
+}
 
 #[derive(Default)]
 pub struct InteractionStore {
@@ -27,13 +51,13 @@ pub struct InteractionStore {
 #[derive(Default)]
 struct ArticleRing {
     order: VecDeque<String>,
-    map: HashMap<String, (String, String)>, // id -> (title, full_description)
+    map: HashMap<String, CachedArticle>,
 }
 
 #[derive(Default)]
 struct LfgStateRing {
     order: VecDeque<MessageId>,
-    map: HashMap<MessageId, HashMap<ClashRole, UserId>>,
+    map: HashMap<MessageId, LfgCardState>,
 }
 
 impl InteractionStore {
@@ -42,6 +66,15 @@ impl InteractionStore {
     }
 
     pub async fn put_article(&self, title: String, full_text: String) -> String {
+        self.put_article_with_url(title, full_text, None).await
+    }
+
+    pub async fn put_article_with_url(
+        &self,
+        title: String,
+        full_text: String,
+        url: Option<String>,
+    ) -> String {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         title.hash(&mut hasher);
@@ -51,8 +84,8 @@ impl InteractionStore {
         let mut guard = self.articles.write().await;
         let mut id = base_id.clone();
         let mut suffix = 1u32;
-        while let Some((existing_title, existing_body)) = guard.map.get(&id) {
-            if *existing_title == title && *existing_body == full_text {
+        while let Some(existing) = guard.map.get(&id) {
+            if existing.title == title && existing.full_text == full_text {
                 return id;
             }
             id = format!("{base_id}-{suffix}");
@@ -65,12 +98,39 @@ impl InteractionStore {
             }
         }
         guard.order.push_back(id.clone());
-        guard.map.insert(id.clone(), (title, full_text));
+        guard.map.insert(
+            id.clone(),
+            CachedArticle {
+                title,
+                full_text,
+                url,
+            },
+        );
         id
     }
 
     pub async fn get_article(&self, id: &str) -> Option<(String, String)> {
+        self.articles
+            .read()
+            .await
+            .map
+            .get(id)
+            .map(|a| (a.title.clone(), a.full_text.clone()))
+    }
+
+    pub async fn get_article_full(&self, id: &str) -> Option<CachedArticle> {
         self.articles.read().await.map.get(id).cloned()
+    }
+
+    pub async fn register_lfg(&self, message_id: MessageId, title: String) {
+        self.set_lfg_card(
+            message_id,
+            LfgCardState {
+                title,
+                slots: HashMap::new(),
+            },
+        )
+        .await;
     }
 
     async fn lfg_lock(&self, message_id: MessageId) -> Arc<Mutex<()>> {
@@ -87,11 +147,11 @@ impl InteractionStore {
             .clone()
     }
 
-    async fn get_lfg_slots(&self, message_id: MessageId) -> Option<HashMap<ClashRole, UserId>> {
+    async fn get_lfg_card(&self, message_id: MessageId) -> Option<LfgCardState> {
         self.lfg_states.read().await.map.get(&message_id).cloned()
     }
 
-    async fn set_lfg_slots(&self, message_id: MessageId, slots: HashMap<ClashRole, UserId>) {
+    async fn set_lfg_card(&self, message_id: MessageId, card: LfgCardState) {
         let mut guard = self.lfg_states.write().await;
         if !guard.map.contains_key(&message_id) {
             if guard.order.len() >= MAX_LFG_MESSAGES {
@@ -101,7 +161,7 @@ impl InteractionStore {
             }
             guard.order.push_back(message_id);
         }
-        guard.map.insert(message_id, slots);
+        guard.map.insert(message_id, card);
     }
 
     /// Применяет действие игрока к составу Clash. Вызывается под per-message блокировкой.
@@ -174,6 +234,50 @@ impl ClashRole {
             _ => None,
         }
     }
+}
+
+/// Интерактивная карточка сбора команды Clash на Components V2 (по Section на каждую роль).
+pub fn build_lfg_v2_components(title: &str, slots: &HashMap<ClashRole, UserId>) -> Vec<Value> {
+    let filled = slots.len();
+    let accent = if filled == 5 { 0x57F287 } else { 0x0AC8B9 };
+    let safe_title = truncate_with_ellipsis(title, 180);
+
+    let subtitle = if filled == 5 {
+        "✅ **Состав укомплектован (5/5)! Удачи в сетке!**"
+    } else {
+        "Нажмите **Занять** справа от роли, чтобы войти в состав (повторное нажатие освободит слот)."
+    };
+
+    let mut children = vec![
+        text_display(format!(
+            "-# PatchPulse LFG • Собрано {filled}/5\n## ⚔️ {safe_title}\n{subtitle}"
+        )),
+        separator(true, 1),
+    ];
+
+    for role in ClashRole::ALL {
+        let (occupant, btn_label, btn_style) = match slots.get(&role) {
+            Some(uid) => (format!("<@{uid}>"), "Освободить", V2ButtonStyle::Success),
+            None => ("*свободно*".to_string(), "Занять", V2ButtonStyle::Secondary),
+        };
+        children.push(section(
+            vec![text_display(format!("**{}** · {occupant}", role.label()))],
+            button_action(
+                &format!("{LFG_PREFIX}{}", role.code()),
+                btn_label,
+                btn_style,
+            ),
+        ));
+    }
+
+    children.push(separator(true, 1));
+    children.push(action_row(vec![button_action(
+        &format!("{LFG_PREFIX}{LFG_ACTION_LEAVE}"),
+        "Покинуть состав",
+        V2ButtonStyle::Danger,
+    )]));
+
+    vec![container(accent, children)]
 }
 
 pub fn build_lfg_embed(title: &str, slots: &HashMap<ClashRole, UserId>) -> CreateEmbed {
@@ -259,31 +363,72 @@ fn parse_slots_from_description(desc: &str) -> HashMap<ClashRole, UserId> {
     slots
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_component_interaction(
     ctx: &Context,
     interaction: &ComponentInteraction,
     store: &InteractionStore,
+    riot: &RiotClient,
+    state_store: &StateStore,
+    metrics: &BotMetrics,
 ) -> Result<()> {
     let custom_id = interaction.data.custom_id.as_str();
 
+    if custom_id == REFRESH_STATUS_ID {
+        let components = match riot.fetch_status().await {
+            Ok(alerts) => build_status_v2_components(&alerts, &riot.platform),
+            Err(e) => vec![container(
+                0xED4245,
+                vec![
+                    text_display("### ❌ Не удалось обновить статус LoL"),
+                    separator(true, 1),
+                    text_display(format!("{e}")),
+                    separator(true, 1),
+                    action_row(vec![button_action(
+                        REFRESH_STATUS_ID,
+                        "🔄 Повторить",
+                        V2ButtonStyle::Secondary,
+                    )]),
+                ],
+            )],
+        };
+        respond_v2_update(&ctx.http, interaction, components).await?;
+        return Ok(());
+    }
+
+    if custom_id == REFRESH_HEALTH_ID {
+        let components = build_health_v2_components(metrics, state_store, riot).await;
+        respond_v2_update(&ctx.http, interaction, components).await?;
+        return Ok(());
+    }
+
     if let Some(article_id) = custom_id.strip_prefix(READ_ARTICLE_PREFIX) {
-        let response = match store.get_article(article_id).await {
-            Some((title, full_text)) => CreateInteractionResponseMessage::new()
-                .embed(
-                    CreateEmbed::new()
-                        .title(truncate_with_ellipsis(&title, 256))
-                        .description(truncate_with_ellipsis(&full_text, 4096))
-                        .color(0x5865F2),
-                )
-                .ephemeral(true),
-            None => CreateInteractionResponseMessage::new()
-                .content("Предпросмотр этой публикации уже вытеснен из кэша памяти - откройте ссылку на оригинал.")
-                .ephemeral(true),
+        let components = match store.get_article_full(article_id).await {
+            Some(article) => {
+                let title = truncate_with_ellipsis(&article.title, 220);
+                let body = truncate_with_ellipsis(&article.full_text, 3400);
+                let mut inner = vec![
+                    text_display(format!("### 📖 {title}")),
+                    separator(true, 1),
+                    text_display(body),
+                ];
+                if let Some(url) = article.url {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        inner.push(separator(true, 1));
+                        inner.push(action_row(vec![button_link(&url, "Открыть оригинал")]));
+                    }
+                }
+                vec![container(0x5865F2, inner)]
+            }
+            None => vec![container(
+                0x5865F2,
+                vec![text_display(
+                    "Предпросмотр этой публикации уже вытеснен из кэша памяти - откройте ссылку на оригинал.",
+                )],
+            )],
         };
 
-        interaction
-            .create_response(&ctx.http, CreateInteractionResponse::Message(response))
-            .await?;
+        respond_v2_message(&ctx.http, interaction, components, true).await?;
         return Ok(());
     }
 
@@ -292,34 +437,84 @@ pub async fn handle_component_interaction(
         let msg_lock = store.lfg_lock(msg_id).await;
         let _guard = msg_lock.lock().await;
 
-        let Some(embed) = interaction.message.embeds.first() else {
-            return Ok(());
-        };
-        let title = embed
-            .title
-            .as_deref()
-            .and_then(|t| t.strip_prefix(LFG_TITLE_PREFIX))
-            .unwrap_or("Турнир Clash")
-            .to_string();
+        // Если это старая Embed-карточка LFG, поддерживаем её бесшовно
+        if let Some(embed) = interaction.message.embeds.first() {
+            let title = embed
+                .title
+                .as_deref()
+                .and_then(|t| t.strip_prefix(LFG_TITLE_PREFIX))
+                .unwrap_or("Турнир Clash")
+                .to_string();
 
-        // Берём актуальное состояние из памяти (защита от гонки) либо перечитываем из Discord
-        let mut slots = match store.get_lfg_slots(msg_id).await {
-            Some(cached) => cached,
-            None => {
-                let latest_desc = match interaction.channel_id.message(&ctx.http, msg_id).await {
-                    Ok(fresh_msg) => fresh_msg
-                        .embeds
-                        .first()
-                        .and_then(|e| e.description.clone())
-                        .unwrap_or_default(),
-                    Err(_) => embed.description.clone().unwrap_or_default(),
-                };
-                parse_slots_from_description(&latest_desc)
+            let mut card = match store.get_lfg_card(msg_id).await {
+                Some(cached) => cached,
+                None => {
+                    let latest_desc = match interaction.channel_id.message(&ctx.http, msg_id).await
+                    {
+                        Ok(fresh_msg) => fresh_msg
+                            .embeds
+                            .first()
+                            .and_then(|e| e.description.clone())
+                            .unwrap_or_default(),
+                        Err(_) => embed.description.clone().unwrap_or_default(),
+                    };
+                    LfgCardState {
+                        title,
+                        slots: parse_slots_from_description(&latest_desc),
+                    }
+                }
+            };
+
+            if let Err(err_msg) =
+                InteractionStore::apply_lfg_action(&mut card.slots, action, interaction.user.id)
+            {
+                interaction
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(err_msg)
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await?;
+                return Ok(());
             }
+
+            let updated_embed = build_lfg_embed(&card.title, &card.slots);
+            interaction
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::UpdateMessage(
+                        CreateInteractionResponseMessage::new()
+                            .embed(updated_embed)
+                            .components(build_lfg_components()),
+                    ),
+                )
+                .await?;
+            store.set_lfg_card(msg_id, card).await;
+            return Ok(());
+        }
+
+        // Новая Components V2 карточка LFG
+        let Some(mut card) = store.get_lfg_card(msg_id).await else {
+            interaction
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(
+                                "Эта карточка сбора команды устарела после перезапуска бота - создайте новую через `/clash_lfg`.",
+                            )
+                            .ephemeral(true),
+                    ),
+                )
+                .await?;
+            return Ok(());
         };
 
         if let Err(err_msg) =
-            InteractionStore::apply_lfg_action(&mut slots, action, interaction.user.id)
+            InteractionStore::apply_lfg_action(&mut card.slots, action, interaction.user.id)
         {
             interaction
                 .create_response(
@@ -334,18 +529,9 @@ pub async fn handle_component_interaction(
             return Ok(());
         }
 
-        let updated_embed = build_lfg_embed(&title, &slots);
-        interaction
-            .create_response(
-                &ctx.http,
-                CreateInteractionResponse::UpdateMessage(
-                    CreateInteractionResponseMessage::new()
-                        .embed(updated_embed)
-                        .components(build_lfg_components()),
-                ),
-            )
-            .await?;
-        store.set_lfg_slots(msg_id, slots).await;
+        let updated_components = build_lfg_v2_components(&card.title, &card.slots);
+        respond_v2_update(&ctx.http, interaction, updated_components).await?;
+        store.set_lfg_card(msg_id, card).await;
     }
 
     Ok(())
@@ -370,5 +556,19 @@ mod tests {
         assert!(InteractionStore::apply_lfg_action(&mut slots, "top", u2).is_err());
         assert_eq!(slots.get(&ClashRole::Top), Some(&u1));
         assert_eq!(slots.get(&ClashRole::Mid), Some(&u2));
+    }
+
+    #[test]
+    fn lfg_v2_card_builds_five_role_sections_inside_container() {
+        let mut slots = HashMap::new();
+        slots.insert(ClashRole::Top, UserId::new(77));
+        let comps = build_lfg_v2_components("Bandle City Cup", &slots);
+        assert_eq!(comps.len(), 1);
+        assert_eq!(comps[0]["type"], 17);
+        let inner = comps[0]["components"].as_array().unwrap();
+        let sections: Vec<_> = inner.iter().filter(|c| c["type"] == 9).collect();
+        assert_eq!(sections.len(), 5);
+        assert_eq!(sections[0]["accessory"]["label"], "Освободить");
+        assert_eq!(sections[1]["accessory"]["label"], "Занять");
     }
 }

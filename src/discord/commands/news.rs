@@ -1,9 +1,9 @@
-use crate::discord::interactions::{build_lfg_components, build_lfg_embed};
+use crate::discord::components_v2::{container, reply_v2_deferred, separator, text_display};
+use crate::discord::interactions::build_lfg_v2_components;
 use crate::discord::publisher::DiscordPublisher;
 use crate::discord::Context;
 use crate::error::BotError;
 use crate::providers::text::truncate_with_ellipsis;
-use serenity::all::{CreateEmbed, CreateEmbedFooter};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
@@ -135,13 +135,10 @@ pub async fn clash_lfg(
         },
     };
 
-    let embed = build_lfg_embed(&cup_name, &HashMap::new());
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .components(build_lfg_components()),
-    )
-    .await?;
+    let components = build_lfg_v2_components(&cup_name, &HashMap::new());
+    if let Some(msg) = reply_v2_deferred(ctx, components, false).await? {
+        ctx.data().interactions.register_lfg(msg.id, cup_name).await;
+    }
 
     Ok(())
 }
@@ -155,30 +152,35 @@ pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
     let main_list = if rot.free_champions.is_empty() {
         "*нет данных*".to_string()
     } else {
-        truncate_with_ellipsis(&rot.free_champions.join(", "), 1024)
+        truncate_with_ellipsis(&rot.free_champions.join(", "), 1500)
     };
     let new_player_list = if rot.new_player_champions.is_empty() {
         "*нет данных*".to_string()
     } else {
-        truncate_with_ellipsis(&rot.new_player_champions.join(", "), 1024)
+        truncate_with_ellipsis(&rot.new_player_champions.join(", "), 1500)
     };
     let new_player_title = match rot.max_new_player_level {
-        Some(lvl) if lvl > 0 => format!("Для новичков (до {lvl} уровня):"),
-        _ => format!("Для новичков ({}):", rot.new_player_champions.len()),
+        Some(lvl) if lvl > 0 => format!("**Для новичков (до {lvl} уровня):**"),
+        _ => format!("**Для новичков ({}):**", rot.new_player_champions.len()),
     };
 
-    let embed = CreateEmbed::new()
-        .title("🔄 Бесплатная ротация чемпионов League of Legends")
-        .field(
-            format!("Основной пул ({}):", rot.free_champions.len()),
-            main_list,
-            false,
-        )
-        .field(new_player_title, new_player_list, false)
-        .color(0xC89B3C)
-        .footer(CreateEmbedFooter::new("League of Legends • Data Dragon"));
+    let components = vec![container(
+        0xC89B3C,
+        vec![
+            text_display(
+                "-# League of Legends • Data Dragon\n## 🔄 Бесплатная ротация чемпионов",
+            ),
+            separator(true, 1),
+            text_display(format!(
+                "**Основной пул ({}):**\n{main_list}",
+                rot.free_champions.len()
+            )),
+            separator(true, 1),
+            text_display(format!("{new_player_title}\n{new_player_list}")),
+        ],
+    )];
 
-    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    reply_v2_deferred(ctx, components, false).await?;
     Ok(())
 }
 
@@ -188,24 +190,39 @@ pub async fn clash(ctx: Context<'_>) -> Result<(), BotError> {
     ctx.defer().await?;
     let events = ctx.data().riot.fetch_upcoming_clash().await?;
 
-    if events.is_empty() {
-        ctx.say("Сейчас в расписании нет предстоящих турниров Clash.").await?;
-        return Ok(());
-    }
+    let components = if events.is_empty() {
+        vec![container(
+            0x0AC8B9,
+            vec![
+                text_display("-# League of Legends • Турнир Clash\n### 🏆 Расписание Clash"),
+                separator(true, 1),
+                text_display("Сейчас в расписании нет предстоящих турниров Clash."),
+            ],
+        )]
+    } else {
+        let lines: Vec<String> = events
+            .iter()
+            .map(|e| {
+                format!(
+                    "• **{}** - старт <t:{}:F> (<t:{}:R>)",
+                    truncate_with_ellipsis(&e.cup_title, 120),
+                    e.start_time.timestamp(),
+                    e.start_time.timestamp()
+                )
+            })
+            .collect();
 
-    let lines: Vec<String> = events
-        .iter()
-        .map(|e| {
-            format!(
-                "• **{}** - старт <t:{}:F> (<t:{}:R>)",
-                e.cup_title,
-                e.start_time.timestamp(),
-                e.start_time.timestamp()
-            )
-        })
-        .collect();
+        vec![container(
+            0x0AC8B9,
+            vec![
+                text_display("-# League of Legends • Турнир Clash\n### 🏆 Ближайшие турниры Clash"),
+                separator(true, 1),
+                text_display(truncate_with_ellipsis(&lines.join("\n"), 3000)),
+                text_display("-# Собрать команду по ролям: `/clash_lfg`"),
+            ],
+        )]
+    };
 
-    ctx.say(truncate_with_ellipsis(&lines.join("\n"), 2000))
-        .await?;
+    reply_v2_deferred(ctx, components, false).await?;
     Ok(())
 }

@@ -1,42 +1,105 @@
 use crate::config::APP_VERSION;
+use crate::discord::components_v2::{
+    action_row, button_action, button_link, container, reply_v2_deferred, section, separator,
+    text_display, V2ButtonStyle,
+};
+use crate::discord::interactions::{REFRESH_HEALTH_ID, REFRESH_STATUS_ID};
 use crate::discord::Context;
 use crate::error::BotError;
+use crate::models::{AlertSeverity, BotMetrics, StatusAlert};
+use crate::providers::riot::RiotClient;
 use crate::providers::text::truncate_with_ellipsis;
-use serenity::all::CreateEmbed;
+use crate::storage::StateStore;
+use chrono::Utc;
+use serde_json::Value;
 use std::sync::atomic::Ordering;
 
-/// Проверить текущий статус серверов LoL
-#[poise::command(slash_command)]
-pub async fn status(ctx: Context<'_>) -> Result<(), BotError> {
-    ctx.defer().await?;
-    let alerts = ctx.data().riot.fetch_status().await?;
+pub fn build_status_v2_components(alerts: &[StatusAlert], platform: &str) -> Vec<Value> {
+    let now_unix = Utc::now().timestamp();
+    let status_url = format!(
+        "https://status.riotgames.com/lol?region={platform}&locale=ru_RU"
+    );
 
     if alerts.is_empty() {
-        ctx.say("✅ Серверы League of Legends работают штатно, активных инцидентов нет.")
-            .await?;
-        return Ok(());
+        return vec![container(
+            0x57F287,
+            vec![
+                section(
+                    vec![text_display(format!(
+                        "-# League of Legends • Регион {}\n### ✅ Серверы работают штатно",
+                        platform.to_ascii_uppercase()
+                    ))],
+                    button_link(&status_url, "Статус Riot"),
+                ),
+                separator(true, 1),
+                text_display("Активных инцидентов и технических работ сейчас нет."),
+                separator(true, 1),
+                section(
+                    vec![text_display(format!("-# Обновлено <t:{now_unix}:R>"))],
+                    button_action(REFRESH_STATUS_ID, "🔄 Обновить", V2ButtonStyle::Secondary),
+                ),
+            ],
+        )];
     }
+
+    let has_incident = alerts
+        .iter()
+        .any(|a| matches!(a.severity, AlertSeverity::Incident));
+    let color = if has_incident { 0xED4245 } else { 0xFEE75C };
+    let header_title = if has_incident {
+        format!("### 🔴 Активных уведомлений: {}", alerts.len())
+    } else {
+        format!("### 🛠️ Технические работы ({})", alerts.len())
+    };
 
     let lines: Vec<String> = alerts
         .iter()
-        .map(|a| format!("• **{}**: {}", a.title, a.description))
+        .map(|a| {
+            let icon = match a.severity {
+                AlertSeverity::Incident => "🔴",
+                AlertSeverity::Maintenance => "🛠️",
+            };
+            let title = truncate_with_ellipsis(&a.title, 140);
+            let desc = truncate_with_ellipsis(&a.description, 450);
+            if desc.is_empty() {
+                format!("{icon} **{title}**")
+            } else {
+                format!("{icon} **{title}**\n{desc}")
+            }
+        })
         .collect();
 
-    ctx.say(truncate_with_ellipsis(&lines.join("\n"), 2000))
-        .await?;
-    Ok(())
+    let body = truncate_with_ellipsis(&lines.join("\n\n"), 2800);
+
+    vec![container(
+        color,
+        vec![
+            section(
+                vec![text_display(format!(
+                    "-# League of Legends • Регион {}\n{header_title}",
+                    platform.to_ascii_uppercase()
+                ))],
+                button_link(&status_url, "Статус Riot"),
+            ),
+            separator(true, 1),
+            text_display(body),
+            separator(true, 1),
+            action_row(vec![button_action(
+                REFRESH_STATUS_ID,
+                "🔄 Обновить",
+                V2ButtonStyle::Secondary,
+            )]),
+            text_display(format!("-# Обновлено <t:{now_unix}:R>")),
+        ],
+    )]
 }
 
-/// Диагностика состояния бота, аптайма и API (только для администраторов)
-#[poise::command(
-    slash_command,
-    guild_only,
-    required_permissions = "ADMINISTRATOR"
-)]
-pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
-    ctx.defer_ephemeral().await?;
-
-    let metrics = &ctx.data().metrics;
+pub async fn build_health_v2_components(
+    metrics: &BotMetrics,
+    store: &StateStore,
+    riot: &RiotClient,
+) -> Vec<Value> {
+    let now_unix = Utc::now().timestamp();
     let uptime_secs = metrics.started_at.elapsed().as_secs();
     let hours = uptime_secs / 3600;
     let mins = (uptime_secs % 3600) / 60;
@@ -54,9 +117,9 @@ pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
         .map(|dt| format!("<t:{}:R>", dt.timestamp()))
         .unwrap_or_else(|| "*ещё не выполнялся*".to_string());
 
-    let guilds_count = ctx.data().store.all_guild_settings().await.len();
-    let state_bytes = ctx.data().store.file_size_bytes().await;
-    let cached_articles = ctx.data().riot.article_cache.read().await.len();
+    let guilds_count = store.all_guild_settings().await.len();
+    let state_bytes = store.file_size_bytes().await;
+    let cached_articles = riot.article_cache.read().await.len();
 
     let key_status = if key_invalid {
         let status_bad = metrics.riot_status_unauthorized.load(Ordering::Relaxed);
@@ -85,27 +148,59 @@ pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
         }
     };
 
-    let embed = CreateEmbed::new()
-        .title(format!("🩺 Диагностика PatchPulse v{APP_VERSION}"))
-        .description(format!(
-            "• **Аптайм:** {hours}ч {mins}м {secs}с\n\
-- **Последний цикл опроса:** {last_poll}\n\
-- **Циклов / ошибок API:** {cycles} / {errors}\n\
-- **Статус Riot API Key:** {key_status}\n\
-- **Источники Deadlock:** {deadlock_sources}\n\
-- **Подключено серверов:** {guilds_count}\n\
-- **Статей в RAM-кэше:** {cached_articles}\n\
-- **Размер `state.json`:** {:.1} КБ",
-            state_bytes as f64 / 1024.0
-        ))
-        .color(if key_invalid { 0xED4245 } else { 0x57F287 });
+    let color = if key_invalid { 0xED4245 } else { 0x57F287 };
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .ephemeral(true),
+    vec![container(
+        color,
+        vec![
+            section(
+                vec![text_display(format!(
+                    "-# PatchPulse • Системная диагностика\n### 🩺 PatchPulse v{APP_VERSION}"
+                ))],
+                button_action(REFRESH_HEALTH_ID, "🔄 Обновить", V2ButtonStyle::Secondary),
+            ),
+            separator(true, 1),
+            text_display(format!(
+                "• **Аптайм:** {hours}ч {mins}м {secs}с\n\
+• **Последний цикл опроса:** {last_poll}\n\
+• **Циклов / ошибок API:** {cycles} / {errors}\n\
+• **Riot API Key:** {key_status}\n\
+• **Источники Deadlock:** {deadlock_sources}\n\
+• **Подключено серверов:** {guilds_count}\n\
+• **Статей в RAM-кэше:** {cached_articles}\n\
+• **Размер `state.json`:** {:.1} КБ",
+                state_bytes as f64 / 1024.0
+            )),
+            text_display(format!("-# Снимок обновлён <t:{now_unix}:R>")),
+        ],
+    )]
+}
+
+/// Проверить текущий статус серверов LoL
+#[poise::command(slash_command)]
+pub async fn status(ctx: Context<'_>) -> Result<(), BotError> {
+    ctx.defer().await?;
+    let riot = &ctx.data().riot;
+    let alerts = riot.fetch_status().await?;
+    let components = build_status_v2_components(&alerts, &riot.platform);
+    reply_v2_deferred(ctx, components, false).await?;
+    Ok(())
+}
+
+/// Диагностика состояния бота, аптайма и API (только для администраторов)
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_permissions = "ADMINISTRATOR"
+)]
+pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+    let components = build_health_v2_components(
+        &ctx.data().metrics,
+        &ctx.data().store,
+        &ctx.data().riot,
     )
-    .await?;
-
+    .await;
+    reply_v2_deferred(ctx, components, true).await?;
     Ok(())
 }

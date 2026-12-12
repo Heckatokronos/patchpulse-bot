@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod components_v2;
 pub mod interactions;
 pub mod publisher;
 pub mod tts;
@@ -39,6 +40,7 @@ pub type Context<'a> = poise::Context<'a, AppState, BotError>;
 
 pub struct ComponentHandler {
     pub cfg: Arc<Config>,
+    pub riot: Arc<RiotClient>,
     pub store: Arc<StateStore>,
     pub interactions: Arc<InteractionStore>,
     pub metrics: Arc<BotMetrics>,
@@ -171,8 +173,15 @@ impl EventHandler for ComponentHandler {
 
     async fn interaction_create(&self, ctx: serenity::all::Context, interaction: Interaction) {
         if let Interaction::Component(comp) = interaction {
-            if let Err(e) =
-                interactions::handle_component_interaction(&ctx, &comp, &self.interactions).await
+            if let Err(e) = interactions::handle_component_interaction(
+                &ctx,
+                &comp,
+                &self.interactions,
+                &self.riot,
+                &self.store,
+                &self.metrics,
+            )
+            .await
             {
                 error!("Ошибка обработки нажатия кнопки: {e}");
             }

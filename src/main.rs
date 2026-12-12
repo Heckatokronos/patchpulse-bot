@@ -64,6 +64,7 @@ async fn main() -> error::Result<()> {
         .framework(framework)
         .event_handler(ComponentHandler {
             cfg: Arc::clone(&cfg),
+            riot: Arc::clone(&riot),
             store: Arc::clone(&store),
             interactions: Arc::clone(&interactions),
             metrics: Arc::clone(&metrics),
