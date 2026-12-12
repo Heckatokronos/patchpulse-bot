@@ -11,6 +11,7 @@ use patchpulse_bot::providers::riot::RiotClient;
 use patchpulse_bot::storage;
 use patchpulse_bot::worker;
 use serenity::all::{ClientBuilder, GatewayIntents};
+use songbird::driver::MixMode;
 use songbird::SerenityInit;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -70,7 +71,7 @@ async fn main() -> error::Result<()> {
             shutdown_rx: shutdown_rx.clone(),
             background_started: AtomicBool::new(false),
         })
-        .register_songbird()
+        .register_songbird_from_config(songbird::Config::default().mix_mode(MixMode::Mono))
         .await?;
 
     let http = Arc::clone(&client.http);

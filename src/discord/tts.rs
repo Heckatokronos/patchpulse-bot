@@ -23,7 +23,7 @@ use tracing::{info, warn};
 const TTS_RETRY_DELAY_MS: u64 = 150;
 const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 const WARMUP_INTERVAL_SECS: u64 = 45;
-const STREAM_BUFFER_BYTES: usize = 32 * 1024;
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_STREAM_AUDIO_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RAM_CACHE_ITEMS: usize = 150;
 const SAME_SPEAKER_COOLDOWN_SECS: u64 = 20;
@@ -521,50 +521,60 @@ fn sanitize_speaker_name(raw: &str) -> String {
     collapsed.chars().take(24).collect()
 }
 
-/// Заменяет URL на "ссылка", кастомные эмодзи <:name:id> на имя, а теги <@id> убирает
+/// Заменяет URL на "ссылка", кастомные эмодзи <:name:id> на имя, теги <@id> убирает,
+/// при этом сохраняет переносы строк для естественных пауз и нарезки предложений в TTS.
 fn normalize_tts_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
+    let mut lines_out = Vec::new();
 
-    while i < chars.len() {
-        if chars[i] == '<' {
-            if let Some(end_offset) = chars[i..].iter().position(|&c| c == '>') {
-                let tag: String = chars[i + 1..i + end_offset].iter().collect();
-                if let Some(rest) = tag.strip_prefix(':').or_else(|| tag.strip_prefix("a:")) {
-                    if let Some((name, _id)) = rest.split_once(':') {
-                        out.push_str(&name.replace('_', " "));
+    for line in raw.lines() {
+        let mut out = String::with_capacity(line.len());
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+
+        while i < chars.len() {
+            if chars[i] == '<' {
+                if let Some(end_offset) = chars[i..].iter().position(|&c| c == '>') {
+                    let tag: String = chars[i + 1..i + end_offset].iter().collect();
+                    if let Some(rest) = tag.strip_prefix(':').or_else(|| tag.strip_prefix("a:")) {
+                        if let Some((name, _id)) = rest.split_once(':') {
+                            out.push_str(&name.replace('_', " "));
+                        }
+                        i += end_offset + 1;
+                        continue;
                     }
-                    i += end_offset + 1;
-                    continue;
-                }
-                if tag.starts_with('@') || tag.starts_with('#') {
-                    i += end_offset + 1;
-                    continue;
+                    if tag.starts_with('@') || tag.starts_with('#') {
+                        i += end_offset + 1;
+                        continue;
+                    }
                 }
             }
+            out.push(chars[i]);
+            i += 1;
         }
-        out.push(chars[i]);
-        i += 1;
+
+        let words: Vec<String> = out
+            .split_whitespace()
+            .map(|w| {
+                let clean_w = w.replace(['"', '«', '»'], "");
+                let trimmed = clean_w.trim_start_matches(['(', '[', '\'']);
+                if trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://")
+                    || trimmed.starts_with("www.")
+                {
+                    "ссылка".to_string()
+                } else {
+                    clean_w
+                }
+            })
+            .filter(|w| !w.is_empty())
+            .collect();
+
+        if !words.is_empty() {
+            lines_out.push(words.join(" "));
+        }
     }
 
-    let words: Vec<String> = out
-        .split_whitespace()
-        .map(|w| {
-            let clean_w = w.replace(['"', '«', '»'], "");
-            let trimmed = clean_w.trim_start_matches(['(', '[', '\'']);
-            if trimmed.starts_with("http://")
-                || trimmed.starts_with("https://")
-                || trimmed.starts_with("www.")
-            {
-                "ссылка".to_string()
-            } else {
-                clean_w
-            }
-        })
-        .collect();
-
-    words.join(" ")
+    lines_out.join("\n")
 }
 
 async fn resolve_speaker_name(ctx: &Context, guild_id: GuildId, user_id: UserId) -> String {
@@ -1001,6 +1011,7 @@ pub async fn speak_text_for_user(
                 ));
             }
         }
+        call.set_bitrate(songbird::driver::Bitrate::Max);
         call.enqueue_input(audio_input).await;
     }
 
@@ -1064,6 +1075,16 @@ mod tests {
         let raw = "Привет <@123456> <:pepe_happy:999> «смотри» https://example.com/patch";
         let normalized = normalize_tts_text(raw);
         assert_eq!(normalized, "Привет pepe happy смотри ссылка");
+    }
+
+    #[test]
+    fn normalize_tts_text_preserves_multiline_breaks() {
+        let raw = "Первая строка\n\nВторая строка и т.д.\nТретья строка";
+        let normalized = normalize_tts_text(raw);
+        assert_eq!(
+            normalized,
+            "Первая строка\nВторая строка и т.д.\nТретья строка"
+        );
     }
 
     #[test]
