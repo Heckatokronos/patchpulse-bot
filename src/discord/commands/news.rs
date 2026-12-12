@@ -2,6 +2,7 @@ use crate::discord::interactions::{build_lfg_components, build_lfg_embed};
 use crate::discord::publisher::DiscordPublisher;
 use crate::discord::Context;
 use crate::error::BotError;
+use crate::providers::text::truncate_with_ellipsis;
 use crate::storage::LolNewsFilter;
 use serenity::all::{CreateEmbed, CreateEmbedFooter};
 use std::collections::HashMap;
@@ -148,12 +149,12 @@ pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
         .title("🔄 Бесплатная ротация чемпионов League of Legends")
         .field(
             format!("Основной пул ({}):", rot.free_champions.len()),
-            rot.free_champions.join(", "),
+            truncate_with_ellipsis(&rot.free_champions.join(", "), 1024),
             false,
         )
         .field(
             format!("Для новичков (до {} уровня):", rot.max_new_player_level),
-            rot.new_player_champions.join(", "),
+            truncate_with_ellipsis(&rot.new_player_champions.join(", "), 1024),
             false,
         )
         .color(0xC89B3C)
@@ -178,7 +179,7 @@ pub async fn clash(ctx: Context<'_>) -> Result<(), BotError> {
         .iter()
         .map(|e| {
             format!(
-                "• **{}** — старт <t:{}:F> (<t:{}:R>)",
+                "• **{}** - старт <t:{}:F> (<t:{}:R>)",
                 e.cup_title,
                 e.start_time.timestamp(),
                 e.start_time.timestamp()
@@ -186,6 +187,7 @@ pub async fn clash(ctx: Context<'_>) -> Result<(), BotError> {
         })
         .collect();
 
-    ctx.say(lines.join("\n")).await?;
+    ctx.say(truncate_with_ellipsis(&lines.join("\n"), 2000))
+        .await?;
     Ok(())
 }

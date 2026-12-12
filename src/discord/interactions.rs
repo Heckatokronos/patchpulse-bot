@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::providers::text::truncate_with_ellipsis;
 use serenity::all::{
     ButtonStyle, ComponentInteraction, Context, CreateActionRow, CreateButton, CreateEmbed,
     CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage, UserId,
@@ -120,7 +121,10 @@ pub fn build_lfg_embed(title: &str, slots: &HashMap<ClashRole, UserId>) -> Creat
     };
 
     CreateEmbed::new()
-        .title(format!("{LFG_TITLE_PREFIX}{title}"))
+        .title(truncate_with_ellipsis(
+            &format!("{LFG_TITLE_PREFIX}{title}"),
+            256,
+        ))
         .description(format!("{}{status_line}", lines.join("\n")))
         .color(if filled == 5 { 0x57F287 } else { 0x0AC8B9 })
         .footer(CreateEmbedFooter::new(format!(
@@ -190,13 +194,13 @@ pub async fn handle_component_interaction(
             Some((title, full_text)) => CreateInteractionResponseMessage::new()
                 .embed(
                     CreateEmbed::new()
-                        .title(title)
-                        .description(full_text)
+                        .title(truncate_with_ellipsis(&title, 256))
+                        .description(truncate_with_ellipsis(&full_text, 4096))
                         .color(0x5865F2),
                 )
                 .ephemeral(true),
             None => CreateInteractionResponseMessage::new()
-                .content("Полный текст этой публикации уже вытеснен из кэша памяти — откройте ссылку в заголовке поста.")
+                .content("Полный текст этой публикации уже вытеснен из кэша памяти - откройте ссылку в заголовке поста.")
                 .ephemeral(true),
         };
 

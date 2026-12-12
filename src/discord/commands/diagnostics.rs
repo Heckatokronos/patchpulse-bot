@@ -1,6 +1,7 @@
 use crate::config::APP_VERSION;
 use crate::discord::Context;
 use crate::error::BotError;
+use crate::providers::text::truncate_with_ellipsis;
 use serenity::all::CreateEmbed;
 use std::sync::atomic::Ordering;
 
@@ -21,7 +22,8 @@ pub async fn status(ctx: Context<'_>) -> Result<(), BotError> {
         .map(|a| format!("• **{}**: {}", a.title, a.description))
         .collect();
 
-    ctx.say(lines.join("\n")).await?;
+    ctx.say(truncate_with_ellipsis(&lines.join("\n"), 2000))
+        .await?;
     Ok(())
 }
 

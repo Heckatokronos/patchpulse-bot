@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::watch;
-use tokio::time::{interval, Duration as TokioDuration};
+use tokio::time::{interval, Duration as TokioDuration, MissedTickBehavior};
 use tracing::{error, info, warn};
 
 fn truncate_status(prefix: &str, title: &str) -> String {
@@ -38,7 +38,8 @@ pub async fn run_background_poller(
     metrics: Arc<BotMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut ticker = interval(TokioDuration::from_secs(cfg.poll_interval_secs));
+    let mut ticker = interval(TokioDuration::from_secs(cfg.poll_interval_secs.max(1)));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let publisher = DiscordPublisher::new(&http);
 
     loop {
@@ -116,6 +117,10 @@ async fn poll_lol(
                 }
             }
         }
+        Err(BotError::RiotUnauthorized { status }) => {
+            had_errors = true;
+            handle_riot_unauthorized(publisher, metrics, guilds, status).await;
+        }
         Err(e) => {
             had_errors = true;
             warn!("Не удалось получить статус серверов LoL: {e}");
@@ -179,16 +184,7 @@ async fn poll_lol(
         }
         Err(BotError::RiotUnauthorized { status }) => {
             had_errors = true;
-            metrics.riot_key_invalid.store(true, Ordering::Relaxed);
-            error!("Riot API отклонил ключ (HTTP {status})");
-
-            if !metrics.riot_alert_sent.swap(true, Ordering::Relaxed) {
-                for settings in guilds.values() {
-                    if let Some(ch) = settings.lol_channel {
-                        let _ = publisher.publish_riot_key_alert(ch).await;
-                    }
-                }
-            }
+            handle_riot_unauthorized(publisher, metrics, guilds, status).await;
         }
         Err(e) => {
             had_errors = true;
@@ -234,6 +230,24 @@ async fn poll_lol(
     }
 
     had_errors
+}
+
+async fn handle_riot_unauthorized(
+    publisher: &DiscordPublisher<'_>,
+    metrics: &BotMetrics,
+    guilds: &HashMap<GuildId, GuildSettings>,
+    status: u16,
+) {
+    metrics.riot_key_invalid.store(true, Ordering::Relaxed);
+    error!("Riot API отклонил ключ (HTTP {status})");
+
+    if !metrics.riot_alert_sent.swap(true, Ordering::Relaxed) {
+        for settings in guilds.values() {
+            if let Some(ch) = settings.lol_channel {
+                let _ = publisher.publish_riot_key_alert(ch).await;
+            }
+        }
+    }
 }
 
 async fn poll_deadlock(

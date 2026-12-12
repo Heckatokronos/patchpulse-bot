@@ -1,7 +1,9 @@
 use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS};
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
-use crate::providers::text::{clean_rich_text, extract_steam_news_content};
+use crate::providers::text::{
+    clean_rich_text, extract_steam_news_content, truncate_with_ellipsis,
+};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::time::Duration;
@@ -70,7 +72,10 @@ impl Cs2Client {
                         sleep(Duration::from_secs(1 << attempt)).await;
                         continue;
                     }
-                    return Err(BotError::Parse(format!("CS2 Steam HTTP {status}: {body}")));
+                    return Err(BotError::Parse(format!(
+                        "CS2 Steam HTTP {status}: {}",
+                        truncate_with_ellipsis(&body, 300)
+                    )));
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -81,7 +86,12 @@ impl Cs2Client {
             }
         }
 
-        Err(BotError::Http(last_err.unwrap()))
+        match last_err {
+            Some(e) => Err(BotError::Http(e)),
+            None => Err(BotError::Parse(format!(
+                "Исчерпаны попытки HTTP-запроса для {url}"
+            ))),
+        }
     }
 
     pub async fn fetch_live_version(&self) -> Result<u64> {
@@ -98,7 +108,7 @@ impl Cs2Client {
 
     pub async fn fetch_latest_news(&self, limit: usize) -> Result<Vec<NewsArticle>> {
         let url = format!(
-            "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={CS2_APP_ID}&count={limit}&maxlength=0"
+            "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={CS2_APP_ID}&count={limit}&maxlength=0&feeds=steam_community_announcements"
         );
         let raw = self.get_text_with_retry(&url).await?;
         let resp: SteamNewsResponse = serde_json::from_str(&raw)?;

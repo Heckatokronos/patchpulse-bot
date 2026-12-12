@@ -17,7 +17,7 @@ use serenity::all::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
-use tokio::time::{interval, Duration};
+use tokio::time::{interval, Duration, MissedTickBehavior};
 use tracing::{error, info};
 use tts::VoiceTracker;
 
@@ -54,12 +54,13 @@ impl EventHandler for ComponentHandler {
         }
 
         let metrics = Arc::clone(&self.metrics);
-        let rotate_secs = self.cfg.presence_rotate_secs;
+        let rotate_secs = self.cfg.presence_rotate_secs.max(1);
         let mut shutdown_rx = self.shutdown_rx.clone();
         let presence_ctx = ctx.clone();
 
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(rotate_secs));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let mut idx = 0usize;
 
             loop {
@@ -146,10 +147,57 @@ impl EventHandler for ComponentHandler {
     }
 }
 
+async fn on_framework_error(err: poise::FrameworkError<'_, AppState, BotError>) {
+    match err {
+        poise::FrameworkError::Command { error, ctx, .. } => {
+            error!(
+                "Ошибка выполнения команды /{}: {error}",
+                ctx.command().qualified_name
+            );
+            let _ = ctx
+                .send(
+                    poise::CreateReply::default()
+                        .content(format!("❌ {error}"))
+                        .ephemeral(true),
+                )
+                .await;
+        }
+        poise::FrameworkError::MissingUserPermissions {
+            missing_permissions,
+            ctx,
+            ..
+        } => {
+            let text = match missing_permissions {
+                Some(perms) => format!("❌ Недостаточно прав для этой команды: `{perms}`."),
+                None => "❌ У тебя недостаточно прав для выполнения этой команды.".to_string(),
+            };
+            let _ = ctx
+                .send(poise::CreateReply::default().content(text).ephemeral(true))
+                .await;
+        }
+        poise::FrameworkError::GuildOnly { ctx, .. } => {
+            let _ = ctx
+                .send(
+                    poise::CreateReply::default()
+                        .content("❌ Эта команда доступна только на сервере.")
+                        .ephemeral(true),
+                )
+                .await;
+        }
+        other => {
+            error!("Внутренняя ошибка Poise: {other}");
+            if let Err(e) = poise::builtins::on_error(other).await {
+                error!("Не удалось отправить стандартный ответ об ошибке Poise: {e}");
+            }
+        }
+    }
+}
+
 pub fn build_framework(state: AppState) -> poise::Framework<AppState, BotError> {
     poise::Framework::builder()
         .options(poise::FrameworkOptions {
             commands: commands::all_commands(),
+            on_error: |err| Box::pin(on_framework_error(err)),
             ..Default::default()
         })
         .setup(|ctx, _ready, framework| {

@@ -1,5 +1,20 @@
 const STEAM_CLAN_IMAGE_CDN: &str = "https://clan.fastly.steamstatic.com/images";
 
+/// Безопасно обрезает строку по количеству символов UTF-8 с многоточием.
+pub fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let cut: String = text.chars().take(max_chars - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
 pub fn is_ui_boilerplate(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("не помните свое имя пользователя")
@@ -156,5 +171,31 @@ pub fn clean_rich_text(raw: &str, max_chars: usize, strip_bbcode: bool, filter_b
             .map(|idx| &truncated[..idx])
             .unwrap_or(&truncated);
         format!("{}…", trimmed.trim_end())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_with_ellipsis_handles_utf8_and_bounds() {
+        assert_eq!(truncate_with_ellipsis("Привет", 0), "");
+        assert_eq!(truncate_with_ellipsis("Привет", 1), "…");
+        assert_eq!(truncate_with_ellipsis("Привет", 6), "Привет");
+        assert_eq!(truncate_with_ellipsis("Привет мир", 7), "Привет…");
+        assert!(truncate_with_ellipsis(&"а".repeat(300), 256).chars().count() <= 256);
+    }
+
+    #[test]
+    fn extract_steam_news_content_expands_macros_and_strips_img() {
+        let raw = "[img]{STEAM_CLAN_IMAGE}/123/cover.png[/img]\n[h2]Патч[/h2]\nТекст обновления";
+        let (body, img) = extract_steam_news_content(raw);
+        assert_eq!(
+            img.as_deref(),
+            Some("https://clan.fastly.steamstatic.com/images/123/cover.png")
+        );
+        assert!(body.contains("**Патч**"));
+        assert!(!body.contains("[img]"));
     }
 }

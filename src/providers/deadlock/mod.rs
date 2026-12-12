@@ -1,6 +1,8 @@
 pub mod news;
 
-use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS}; use crate::error::{BotError, Result};
+use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS};
+use crate::error::{BotError, Result};
+use crate::providers::text::truncate_with_ellipsis;
 use reqwest::{Client, StatusCode};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -38,7 +40,10 @@ impl DeadlockClient {
                         sleep(Duration::from_secs(1 << attempt)).await;
                         continue;
                     }
-                    return Err(BotError::Parse(format!("HTTP {status} для {url}: {body}")));
+                    return Err(BotError::Parse(format!(
+                        "HTTP {status} для {url}: {}",
+                        truncate_with_ellipsis(&body, 300)
+                    )));
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -49,7 +54,12 @@ impl DeadlockClient {
             }
         }
 
-        Err(BotError::Http(last_err.unwrap()))
+        match last_err {
+            Some(e) => Err(BotError::Http(e)),
+            None => Err(BotError::Parse(format!(
+                "Исчерпаны попытки HTTP-запроса для {url}"
+            ))),
+        }
     }
 }
 

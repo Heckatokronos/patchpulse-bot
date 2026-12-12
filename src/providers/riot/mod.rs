@@ -3,7 +3,9 @@ pub mod news;
 pub mod rotation;
 pub mod status;
 
-use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS}; use crate::error::{BotError, Result};
+use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS};
+use crate::error::{BotError, Result};
+use crate::providers::text::truncate_with_ellipsis;
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -86,7 +88,10 @@ impl RiotClient {
                         sleep(Duration::from_secs(1 << attempt)).await;
                         continue;
                     }
-                    return Err(BotError::Parse(format!("HTTP {status} для {url}: {body}")));
+                    return Err(BotError::Parse(format!(
+                        "HTTP {status} для {url}: {}",
+                        truncate_with_ellipsis(&body, 300)
+                    )));
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -97,13 +102,22 @@ impl RiotClient {
             }
         }
 
-        Err(BotError::Http(last_err.unwrap()))
+        match last_err {
+            Some(e) => Err(BotError::Http(e)),
+            None => Err(BotError::Parse(format!(
+                "Исчерпаны попытки HTTP-запроса для {url}"
+            ))),
+        }
     }
 
     pub(crate) async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
         let body = self.get_text_with_retry(url, true).await?;
-        serde_json::from_str::<T>(&body)
-            .map_err(|e| BotError::Parse(format!("Ошибка JSON ({e}) для {url}: {body}")))
+        serde_json::from_str::<T>(&body).map_err(|e| {
+            BotError::Parse(format!(
+                "Ошибка JSON ({e}) для {url}: {}",
+                truncate_with_ellipsis(&body, 300)
+            ))
+        })
     }
 }
 

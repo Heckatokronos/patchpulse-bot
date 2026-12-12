@@ -36,19 +36,23 @@ impl Config {
     pub fn from_env() -> Self {
         dotenv().ok();
 
+        let news_locale = env::var("RIOT_NEWS_LOCALE")
+            .or_else(|_| env::var("NEWS_LOCALE"))
+            .unwrap_or_else(|_| "ru-ru".into());
+
         Self {
             discord_token: env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN не задан в .env"),
             riot_api_key: env::var("RIOT_API_KEY").expect("RIOT_API_KEY не задан в .env"),
             riot_platform: env::var("RIOT_PLATFORM").unwrap_or_else(|_| "ru".into()),
-            news_locale: env::var("RIOT_NEWS_LOCALE").unwrap_or_else(|_| "ru-ru".into()),
+            news_locale,
             state_path: env::var("STATE_PATH").unwrap_or_else(|_| "state.json".into()),
-            poll_interval_secs: env_parse("POLL_INTERVAL_SECS", 300),
-            presence_rotate_secs: env_parse("PRESENCE_ROTATE_SECS", 45),
-            news_fetch_limit: env_parse("NEWS_FETCH_LIMIT", 5),
+            poll_interval_secs: env_parse("POLL_INTERVAL_SECS", 300).max(1),
+            presence_rotate_secs: env_parse("PRESENCE_ROTATE_SECS", 45).max(1),
+            news_fetch_limit: env_parse("NEWS_FETCH_LIMIT", 5).max(1),
             clash_remind_mins: env_parse("CLASH_REMIND_MINS", 35),
             edge_tts_bin: env::var("EDGE_TTS_BIN").unwrap_or_else(|_| "edge-tts".into()),
-            tts_timeout_secs: env_parse("TTS_TIMEOUT_SECS", 12),
-            tts_max_chars: env_parse("TTS_MAX_CHARS", 500),
+            tts_timeout_secs: env_parse("TTS_TIMEOUT_SECS", 12).max(1),
+            tts_max_chars: env_parse("TTS_MAX_CHARS", 500).max(1),
             tts_idle_timeout_secs: env_parse("TTS_IDLE_TIMEOUT_SECS", 900),
             tts_rate: env::var("TTS_RATE").unwrap_or_else(|_| "+0%".into()),
             tts_daemon_url: env::var("TTS_DAEMON_URL")

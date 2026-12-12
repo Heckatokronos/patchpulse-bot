@@ -9,6 +9,8 @@ use songbird::input::{AsyncAdapterStream, AsyncReadOnlySource, AudioStream, Inpu
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
@@ -24,6 +26,16 @@ const WARMUP_INTERVAL_SECS: u64 = 45;
 const STREAM_BUFFER_BYTES: usize = 32 * 1024;
 const MAX_RAM_CACHE_ITEMS: usize = 150;
 const SAME_SPEAKER_COOLDOWN_SECS: u64 = 20;
+
+static FALLBACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 #[derive(Default)]
 struct AudioRamCache {
@@ -147,7 +159,7 @@ pub async fn run_tts_warmup(
                 if !tracker.has_active_voices().await {
                     continue;
                 }
-                let _ = tracker
+                if let Ok(resp) = tracker
                     .http
                     .post(&cfg.tts_daemon_url)
                     .timeout(Duration::from_secs(6))
@@ -157,7 +169,10 @@ pub async fn run_tts_warmup(
                         rate: &cfg.tts_rate,
                     })
                     .send()
-                    .await;
+                    .await
+                {
+                    let _ = resp.bytes().await;
+                }
             }
         }
     }
@@ -455,7 +470,9 @@ async fn synth_via_cli(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let out_path = std::env::temp_dir().join(format!("patchpulse_tts_fallback_{ts}.mp3"));
+    let seq = FALLBACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let out_path = std::env::temp_dir().join(format!("patchpulse_tts_fallback_{ts}_{seq}.mp3"));
+    let _cleanup_guard = TempFileGuard(out_path.clone());
 
     let mut cmd = Command::new(bin);
     cmd.arg(format!("--voice={voice}"))
@@ -507,6 +524,13 @@ async fn build_audio_input(
     let dynamic_ms = (5000 + (text.chars().count() as u64) * 15).max(cfg.tts_timeout_secs * 1000);
 
     for attempt in 0..2 {
+        let attempt_key = cache_key(attempt_voice, &cfg.tts_rate, &attempt_text);
+        if attempt > 0 {
+            if let Some(cached) = tracker.audio_cache.read().await.get(attempt_key) {
+                return Ok(cached.into());
+            }
+        }
+
         let req_timeout = if attempt == 0 {
             Duration::from_millis(dynamic_ms)
         } else {
@@ -573,7 +597,7 @@ async fn build_audio_input(
                                         .audio_cache
                                         .write()
                                         .await
-                                        .insert(key, full_buf.freeze());
+                                        .insert(attempt_key, full_buf.freeze());
                                 }
                                 break;
                             }
@@ -631,7 +655,11 @@ async fn build_audio_input(
                 .await
                 .map_err(|e| BotError::Voice(format!("Ошибка edge-tts: {e}")))?;
 
-                tracker.audio_cache.write().await.insert(key, audio.clone());
+                tracker
+                    .audio_cache
+                    .write()
+                    .await
+                    .insert(attempt_key, audio.clone());
                 return Ok(audio.into());
             }
         }
@@ -691,11 +719,12 @@ pub async fn speak_text_for_user(
 
     let call_lock = join_res
         .map_err(|e| BotError::Voice(format!("Не удалось зайти в голосовой канал: {e}")))?;
+    // Фиксируем активность сразу после входа, чтобы idle_watcher вывел бота даже при ошибке синтеза
+    tracker.touch(guild_id).await;
     let audio_input = audio_res?;
 
     {
         let mut call = call_lock.lock().await;
-        let _ = symphonia::default::get_probe();
         call.enqueue_input(audio_input).await;
     }
 
@@ -706,12 +735,29 @@ pub async fn speak_text_for_user(
 
 pub async fn stop_playback_for_user(
     ctx: &Context,
+    store: &StateStore,
     tracker: &VoiceTracker,
     user_id: UserId,
 ) -> Result<()> {
-    let (guild_id, _) = find_user_voice_channel(ctx, user_id).ok_or_else(|| {
+    let (guild_id, user_channel_id) = find_user_voice_channel(ctx, user_id).ok_or_else(|| {
         BotError::Voice("Ты сейчас не находишься ни в одном голосовом канале на сервере.".into())
     })?;
+
+    check_user_tts_permission(ctx, store, guild_id, user_id).await?;
+
+    let bot_id = ctx.cache.current_user().id;
+    let bot_channel = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|g| g.voice_states.get(&bot_id).and_then(|vs| vs.channel_id));
+    if let Some(bot_ch) = bot_channel {
+        if bot_ch != user_channel_id {
+            return Err(BotError::Voice(
+                "Нужно находиться в одном голосовом канале с ботом, чтобы остановить озвучку."
+                    .into(),
+            ));
+        }
+    }
 
     let manager = songbird::get(ctx)
         .await
@@ -728,6 +774,56 @@ pub async fn stop_playback_for_user(
 
     tracker.touch(guild_id).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_tts_text_replaces_links_emoji_mentions_and_quotes() {
+        let raw = "Привет <@123456> <:pepe_happy:999> «смотри» https://example.com/patch";
+        let normalized = normalize_tts_text(raw);
+        assert_eq!(normalized, "Привет pepe happy смотри ссылка");
+    }
+
+    #[test]
+    fn resolve_effective_voice_switches_language_preserving_gender() {
+        assert_eq!(
+            resolve_effective_voice("ru-RU-DmitryNeural", "hello world"),
+            "en-US-ChristopherNeural"
+        );
+        assert_eq!(
+            resolve_effective_voice("ru-RU-SvetlanaNeural", "good game"),
+            "en-US-JennyNeural"
+        );
+        assert_eq!(
+            resolve_effective_voice("en-US-JennyNeural", "привет"),
+            "ru-RU-SvetlanaNeural"
+        );
+    }
+
+    #[test]
+    fn cache_key_differs_between_primary_and_fallback_voice() {
+        let primary = cache_key("ru-RU-DmitryNeural", "+0%", "тест");
+        let fallback = cache_key("ru-RU-SvetlanaNeural", "+0%", "тест");
+        assert_ne!(primary, fallback);
+    }
+
+    #[test]
+    fn temp_file_guard_removes_file_on_drop() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("patchpulse_guard_test_{ts}.mp3"));
+        std::fs::write(&path, b"tmp").unwrap();
+        assert!(path.exists());
+        {
+            let _guard = TempFileGuard(path.clone());
+        }
+        assert!(!path.exists());
+    }
 }
 
 

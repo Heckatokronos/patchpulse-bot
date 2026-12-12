@@ -1,7 +1,6 @@
 use patchpulse_bot::discord::interactions::ClashRole;
 use patchpulse_bot::models::NewsCategory;
-use patchpulse_bot::providers::deadlock::news::clean_snippet;
-use patchpulse_bot::providers::riot::news::clean_html_text;
+use patchpulse_bot::providers::text::clean_rich_text;
 use patchpulse_bot::storage::BoundedHistory;
 
 #[test]
@@ -15,7 +14,7 @@ fn riot_html_strips_boilerplate_and_formats_lists() {
         </ul>
     "#;
 
-    let cleaned = clean_html_text(raw, 900);
+    let cleaned = clean_rich_text(raw, 900, false, true);
     assert!(!cleaned.contains("Не помните свое имя"));
     assert!(cleaned.starts_with("Всем привет, на связи Pabro и Meddler!"));
     assert!(cleaned.contains("• Полный анонс состоится в январе."));
@@ -30,7 +29,7 @@ fn deadlock_snippet_splits_divs_and_sub_bullets() {
         <div>-- Note: The different audio tracks authored are 6s and 9s.</div>
     "#;
 
-    let cleaned = clean_snippet(raw, 1400);
+    let cleaned = clean_rich_text(raw, 1400, true, false);
     let lines: Vec<&str> = cleaned.lines().collect();
     assert_eq!(lines[0], "• Base gun damage increased by 4%");
     assert_eq!(lines[1], "• Mid-Boss timer changed");

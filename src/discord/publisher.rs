@@ -1,6 +1,7 @@
 use super::interactions::{InteractionStore, READ_ARTICLE_PREFIX};
-use crate::error::Result;
+use crate::error::{BotError, Result};
 use crate::models::{AlertSeverity, ClashPhaseEvent, Game, NewsArticle, StatusAlert};
+use crate::providers::text::truncate_with_ellipsis;
 use crate::storage::GuildSettings;
 use chrono::Duration;
 use serenity::all::{
@@ -25,8 +26,11 @@ impl<'a> DiscordPublisher<'a> {
         };
 
         let embed = CreateEmbed::new()
-            .title(format!("[{label}] {}", alert.title))
-            .description(&alert.description)
+            .title(truncate_with_ellipsis(
+                &format!("[{label}] {}", alert.title),
+                256,
+            ))
+            .description(truncate_with_ellipsis(&alert.description, 4096))
             .url(&alert.status_url)
             .color(color)
             .footer(CreateEmbedFooter::new("League of Legends • Статус серверов"));
@@ -69,24 +73,27 @@ impl<'a> DiscordPublisher<'a> {
         );
 
         if let Some(voice_channel) = settings.clash_voice_channel {
-            let start_ts =
-                Timestamp::from_unix_timestamp(start_unix).expect("Валидный timestamp");
+            let start_ts = Timestamp::from_unix_timestamp(start_unix)
+                .map_err(|e| BotError::Parse(format!("Некорректный timestamp старта Clash: {e}")))?;
             let end_ts =
                 Timestamp::from_unix_timestamp((event.start_time + Duration::hours(3)).timestamp())
-                    .expect("Валидный timestamp");
+                    .map_err(|e| {
+                        BotError::Parse(format!("Некорректный timestamp окончания Clash: {e}"))
+                    })?;
 
+            let event_name = truncate_with_ellipsis(&event.cup_title, 100);
             let scheduled =
-                CreateScheduledEvent::new(ScheduledEventType::Voice, &event.cup_title, start_ts)
+                CreateScheduledEvent::new(ScheduledEventType::Voice, event_name, start_ts)
                     .end_time(end_ts)
                     .channel_id(voice_channel)
-                    .description(&description);
+                    .description(truncate_with_ellipsis(&description, 1000));
 
             guild_id.create_scheduled_event(self.http, scheduled).await?;
         }
 
         if let Some(text_channel) = settings.lol_channel {
             let embed = CreateEmbed::new()
-                .title(format!("🏆 {}", event.cup_title))
+                .title(truncate_with_ellipsis(&format!("🏆 {}", event.cup_title), 256))
                 .description(description)
                 .color(0x0AC8B9)
                 .footer(CreateEmbedFooter::new("League of Legends • Турнир Clash"));
@@ -115,7 +122,10 @@ impl<'a> DiscordPublisher<'a> {
 
         let start_unix = event.start_time.timestamp();
         let embed = CreateEmbed::new()
-            .title(format!("⏰ Скоро старт: {}", event.cup_title))
+            .title(truncate_with_ellipsis(
+                &format!("⏰ Скоро старт: {}", event.cup_title),
+                256,
+            ))
             .description(format!(
                 "Не забудьте подтвердить составы и зайти в лобби!\n\
                 **Начало матчей:** <t:{start_unix}:F> (<t:{start_unix}:R>)"
@@ -151,8 +161,8 @@ impl<'a> DiscordPublisher<'a> {
         };
 
         let mut embed = CreateEmbed::new()
-            .title(&article.title)
-            .description(&article.description)
+            .title(truncate_with_ellipsis(&article.title, 256))
+            .description(truncate_with_ellipsis(&article.description, 4096))
             .url(&article.url)
             .color(color)
             .footer(CreateEmbedFooter::new(footer_text));
