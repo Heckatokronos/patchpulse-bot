@@ -1,6 +1,5 @@
 import asyncio
 import concurrent.futures
-import inspect
 import json
 import logging
 import re
@@ -8,11 +7,6 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import edge_tts
-
-try:
-    import aiohttp
-except ImportError:
-    aiohttp = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,8 +16,6 @@ logging.basicConfig(
 logger = logging.getLogger("edge-tts-daemon")
 
 LOOP = asyncio.new_event_loop()
-SHARED_CONNECTOR = None
-SUPPORTS_CONNECTOR = "connector" in inspect.signature(edge_tts.Communicate.__init__).parameters
 
 FALLBACK_VOICE = {
     "ru-RU-DmitryNeural": "ru-RU-SvetlanaNeural",
@@ -34,7 +26,7 @@ FALLBACK_VOICE = {
 
 FIRST_SEGMENT_MAX_CHARS = 100
 MAX_SEGMENT_CHARS = 180
-FIRST_CHUNK_TIMEOUT_SECS = 4.0
+FIRST_CHUNK_TIMEOUT_SECS = 3.5
 CHUNK_IDLE_TIMEOUT_SECS = 8.0
 MAX_CONCURRENT_SEGMENTS = 3
 
@@ -47,10 +39,7 @@ SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 
 
 def _run_loop():
-    global SHARED_CONNECTOR
     asyncio.set_event_loop(LOOP)
-    if aiohttp is not None and SUPPORTS_CONNECTOR:
-        SHARED_CONNECTOR = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
     LOOP.run_forever()
 
 
@@ -143,11 +132,7 @@ def split_segments(raw_text: str, max_chars: int = MAX_SEGMENT_CHARS) -> list[st
 
 async def _synth_segment_bytes(text: str, voice: str, rate: str) -> bytes:
     """Синтезирует один короткий сегмент в память с быстрым таймаутом на первый чанк."""
-    kwargs = {"text": text, "voice": voice, "rate": rate}
-    if SHARED_CONNECTOR is not None and SUPPORTS_CONNECTOR:
-        kwargs["connector"] = SHARED_CONNECTOR
-
-    communicate = edge_tts.Communicate(**kwargs)
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
     stream = communicate.stream()
     out = bytearray()
 
@@ -289,6 +274,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
+            if not LOOP.is_running():
+                self.send_error(500, "Event loop is not running")
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", "2")
