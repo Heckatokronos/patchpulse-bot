@@ -145,18 +145,29 @@ pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
     ctx.defer().await?;
     let rot = ctx.data().riot.fetch_champion_rotation().await?;
 
+    let main_list = if rot.free_champions.is_empty() {
+        "*нет данных*".to_string()
+    } else {
+        truncate_with_ellipsis(&rot.free_champions.join(", "), 1024)
+    };
+    let new_player_list = if rot.new_player_champions.is_empty() {
+        "*нет данных*".to_string()
+    } else {
+        truncate_with_ellipsis(&rot.new_player_champions.join(", "), 1024)
+    };
+    let new_player_title = match rot.max_new_player_level {
+        Some(lvl) if lvl > 0 => format!("Для новичков (до {lvl} уровня):"),
+        _ => format!("Для новичков ({}):", rot.new_player_champions.len()),
+    };
+
     let embed = CreateEmbed::new()
         .title("🔄 Бесплатная ротация чемпионов League of Legends")
         .field(
             format!("Основной пул ({}):", rot.free_champions.len()),
-            truncate_with_ellipsis(&rot.free_champions.join(", "), 1024),
+            main_list,
             false,
         )
-        .field(
-            format!("Для новичков (до {} уровня):", rot.max_new_player_level),
-            truncate_with_ellipsis(&rot.new_player_champions.join(", "), 1024),
-            false,
-        )
+        .field(new_player_title, new_player_list, false)
         .color(0xC89B3C)
         .footer(CreateEmbedFooter::new("League of Legends • Data Dragon"));
 

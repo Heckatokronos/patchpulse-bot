@@ -90,7 +90,7 @@ pub struct NewsArticle {
 pub struct ChampionRotation {
     pub free_champions: Vec<String>,
     pub new_player_champions: Vec<String>,
-    pub max_new_player_level: i32,
+    pub max_new_player_level: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]

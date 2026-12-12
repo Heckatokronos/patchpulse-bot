@@ -7,9 +7,12 @@ use std::collections::HashMap;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RotationResponse {
+    #[serde(default, alias = "sr")]
     free_champion_ids: Vec<i32>,
+    #[serde(default, alias = "newplayer")]
     free_champion_ids_for_new_players: Vec<i32>,
-    max_new_player_level: i32,
+    #[serde(default)]
+    max_new_player_level: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -104,5 +107,28 @@ impl RiotClient {
             *self.champion_names.write().await = map.clone();
         }
         map
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_response_parses_new_sr_newplayer_schema() {
+        let raw = r#"{"sr":[29,30,40],"newplayer":[17,18]}"#;
+        let parsed: RotationResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.free_champion_ids, vec![29, 30, 40]);
+        assert_eq!(parsed.free_champion_ids_for_new_players, vec![17, 18]);
+        assert_eq!(parsed.max_new_player_level, None);
+    }
+
+    #[test]
+    fn rotation_response_parses_legacy_schema() {
+        let raw = r#"{"freeChampionIds":[1,2],"freeChampionIdsForNewPlayers":[3],"maxNewPlayerLevel":10}"#;
+        let parsed: RotationResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.free_champion_ids, vec![1, 2]);
+        assert_eq!(parsed.free_champion_ids_for_new_players, vec![3]);
+        assert_eq!(parsed.max_new_player_level, Some(10));
     }
 }
