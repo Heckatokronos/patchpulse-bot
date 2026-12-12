@@ -1,12 +1,19 @@
 import asyncio
 import concurrent.futures
+import inspect
 import json
 import logging
 import re
+import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import edge_tts
+
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -16,6 +23,7 @@ logging.basicConfig(
 logger = logging.getLogger("edge-tts-daemon")
 
 LOOP = asyncio.new_event_loop()
+SUPPORTS_CONNECTOR = "connector" in inspect.signature(edge_tts.Communicate.__init__).parameters
 
 FALLBACK_VOICE = {
     "ru-RU-DmitryNeural": "ru-RU-SvetlanaNeural",
@@ -72,10 +80,19 @@ async def _stream_once(
     cancel_event: asyncio.Event,
 ) -> bool:
     """
-    Стримит один непрерывный WebSocket-поток edge-tts с per-chunk idle timeout.
+    Стримит один непрерывный WebSocket-поток edge-tts по IPv4 с per-chunk idle timeout.
     Возвращает True, если хотя бы один аудиочанк уже был отправлен в очередь.
     """
-    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+    conn = (
+        aiohttp.TCPConnector(family=socket.AF_INET)
+        if (aiohttp is not None and SUPPORTS_CONNECTOR)
+        else None
+    )
+    kwargs = {"text": text, "voice": voice, "rate": rate}
+    if conn is not None:
+        kwargs["connector"] = conn
+
+    communicate = edge_tts.Communicate(**kwargs)
     stream = communicate.stream()
     got_audio = False
 
@@ -99,6 +116,11 @@ async def _stream_once(
             await stream.aclose()
         except Exception:
             pass
+        if conn is not None and not conn.closed:
+            try:
+                await conn.close()
+            except Exception:
+                pass
 
     if not got_audio:
         raise RuntimeError("NoAudioReceived")
