@@ -228,7 +228,7 @@ pub async fn run_tts_warmup(
                     .post(&cfg.tts_daemon_url)
                     .timeout(Duration::from_secs(6))
                     .json(&TtsRequest {
-                        text: ".",
+                        text: "а",
                         voice: TtsVoice::DmitryRu.edge_id(),
                         rate: &cfg.tts_rate,
                     })

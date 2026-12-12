@@ -117,7 +117,8 @@ def split_segments(raw_text: str, max_chars: int = MAX_SEGMENT_CHARS) -> list[st
             segments.append(buf)
 
     flush_current()
-    return segments
+    # Отбрасываем сегменты без букв/цифр (вроде одиночной "."), на которые Microsoft всегда шлёт NoAudioReceived
+    return [seg for seg in segments if any(ch.isalnum() for ch in seg)]
 
 
 async def _synth_segment_bytes(text: str, voice: str, rate: str) -> bytes:
