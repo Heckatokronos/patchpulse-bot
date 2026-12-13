@@ -5,7 +5,7 @@ use super::components_v2::{
 use super::interactions::{InteractionStore, READ_ARTICLE_PREFIX};
 use crate::error::{BotError, Result};
 use crate::models::{AlertSeverity, ClashPhaseEvent, Game, NewsArticle, NewsCategory, StatusAlert};
-use crate::providers::text::truncate_with_ellipsis;
+use crate::providers::text::{strip_trailing_ellipsis_line, truncate_with_ellipsis};
 use crate::storage::{GuildSettings, LolNewsFilter, StateStore};
 use chrono::{Duration, Utc};
 use serenity::all::{
@@ -466,11 +466,27 @@ impl<'a> DiscordPublisher<'a> {
         };
 
         let title = truncate_with_ellipsis(&article.title, 220);
-        let body = if article.description.trim().is_empty() {
+        let has_more_details =
+            article.full_description.chars().count() > article.description.chars().count() + 40;
+        let has_url = article.url.starts_with("http://") || article.url.starts_with("https://");
+
+        let raw_body = if article.description.trim().is_empty() {
             "Подробности доступны по ссылке ниже.".to_string()
         } else {
             truncate_with_ellipsis(&article.description, 2600)
         };
+        let (mut body, was_truncated) = strip_trailing_ellipsis_line(&raw_body);
+        if has_more_details {
+            let hint = if article.category == NewsCategory::PatchNotes {
+                "-# Показана часть списка изменений - нажмите «Подробнее»"
+            } else {
+                "-# Показана часть публикации - нажмите «Подробнее»"
+            };
+            body.push_str("\n\n");
+            body.push_str(hint);
+        } else if was_truncated && has_url {
+            body.push_str("\n\n-# Показана часть публикации - полный текст по кнопке ниже");
+        }
 
         let mut card_children = Vec::new();
         if let Some(img) = &article.image_url {
@@ -486,7 +502,7 @@ impl<'a> DiscordPublisher<'a> {
         card_children.push(text_display(body));
 
         let mut buttons = Vec::new();
-        if article.full_description.chars().count() > article.description.chars().count() + 40 {
+        if has_more_details {
             let article_id = interactions
                 .put_article_with_url(
                     article.title.clone(),
@@ -500,7 +516,7 @@ impl<'a> DiscordPublisher<'a> {
                 V2ButtonStyle::Secondary,
             ));
         }
-        if article.url.starts_with("http://") || article.url.starts_with("https://") {
+        if has_url {
             buttons.push(button_link(&article.url, "Открыть оригинал"));
         }
         if !buttons.is_empty() {

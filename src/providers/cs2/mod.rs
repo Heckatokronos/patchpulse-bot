@@ -1,7 +1,9 @@
 use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS};
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
-use crate::providers::text::{clean_rich_text, extract_steam_news_content, truncate_with_ellipsis};
+use crate::providers::text::{
+    extract_steam_news_content, format_steam_news_text, truncate_with_ellipsis,
+};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::time::Duration;
@@ -123,8 +125,8 @@ impl Cs2Client {
                     category: NewsCategory::from_title_and_url(&i.title, &i.url),
                     url: i.url,
                     title: i.title,
-                    description: clean_rich_text(&cleaned_body, 1400, true, false),
-                    full_description: clean_rich_text(&cleaned_body, 3900, true, false),
+                    description: format_steam_news_text(&cleaned_body, 1400),
+                    full_description: format_steam_news_text(&cleaned_body, 3300),
                     image_url,
                 }
             })

@@ -7,7 +7,7 @@ use super::components_v2::{
 use crate::error::Result;
 use crate::models::BotMetrics;
 use crate::providers::riot::RiotClient;
-use crate::providers::text::truncate_with_ellipsis;
+use crate::providers::text::{strip_trailing_ellipsis_line, truncate_with_ellipsis};
 use crate::storage::{PersistedLfgCard, StateStore};
 use chrono::Utc;
 use serde_json::Value;
@@ -455,7 +455,15 @@ pub async fn handle_component_interaction(
         let components = match store.get_article_full(article_id).await {
             Some(article) => {
                 let title = truncate_with_ellipsis(&article.title, 220);
-                let body = truncate_with_ellipsis(&article.full_text, 3400);
+                let has_valid_url = article
+                    .url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
+                let raw_body = truncate_with_ellipsis(&article.full_text, 3400);
+                let (mut body, was_truncated) = strip_trailing_ellipsis_line(&raw_body);
+                if was_truncated && has_valid_url {
+                    body.push_str("\n\n-# Полная версия доступна по кнопке «Открыть оригинал»");
+                }
                 let mut inner = vec![
                     text_display(format!("### 📖 {title}")),
                     separator(true, 1),

@@ -266,6 +266,347 @@ pub fn clean_rich_text(
     }
 }
 
+/// Убирает одиночную строку многоточия (`\n…` / `\n...`) в конце обрезанного текста,
+/// возвращая `(очищенный_текст, была_ли_обрезка_по_строке)`.
+pub fn strip_trailing_ellipsis_line(text: &str) -> (String, bool) {
+    let trimmed = text.trim_end();
+    if let Some(before) = trimmed.strip_suffix("\n…") {
+        (before.trim_end().to_string(), true)
+    } else if let Some(before) = trimmed.strip_suffix("\n...") {
+        (before.trim_end().to_string(), true)
+    } else {
+        (trimmed.to_string(), false)
+    }
+}
+
+/// Преобразует BBCode-ссылки `[url=https://...]Текст[/url]` в Markdown-ссылки Discord.
+fn convert_bbcode_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(start) = rest.to_ascii_lowercase().find("[url=") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 5..];
+        let Some(url_end) = after_open.find(']') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let raw_url = after_open[..url_end].trim().trim_matches('"');
+        let after_bracket = &after_open[url_end + 1..];
+        let Some(close_idx) = after_bracket.to_ascii_lowercase().find("[/url]") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let label = after_bracket[..close_idx].trim();
+        let valid_url = (raw_url.starts_with("http://") || raw_url.starts_with("https://"))
+            && !raw_url.chars().any(|c| c.is_whitespace() || c == ')');
+
+        if valid_url && !label.is_empty() && label != raw_url {
+            out.push(ESCAPED_LBRACKET_SENTINEL);
+            out.push_str(label);
+            out.push(ESCAPED_RBRACKET_SENTINEL);
+            out.push_str(&format!("({raw_url})"));
+        } else if !label.is_empty() {
+            out.push_str(label);
+        } else if valid_url {
+            out.push_str(raw_url);
+        }
+
+        rest = &after_bracket[close_idx + 6..];
+    }
+
+    out.push_str(rest);
+    out
+}
+
+/// Извлекает заголовок раздела из строки вида `[ General ]`, `**[ MAPS ]**` или короткого `**Заголовка**`.
+fn extract_steam_heading(line: &str) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("### ") {
+        let mut title = rest.trim();
+        if let Some(unbolded) = title.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+            if !unbolded.contains("**") {
+                title = unbolded.trim();
+            }
+        }
+        if let Some(unbracketed) = title.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if !unbracketed.contains('[') && !unbracketed.contains(']') {
+                title = unbracketed.trim();
+            }
+        }
+        let title = title.trim_end_matches(':').trim();
+        if !title.is_empty() {
+            return Some(title.to_string());
+        }
+        return None;
+    }
+
+    let unwrapped = line
+        .strip_prefix("**")
+        .and_then(|s| s.strip_suffix("**"))
+        .filter(|inner| !inner.contains("**"))
+        .map(str::trim);
+
+    let candidate = unwrapped.unwrap_or(line).trim();
+
+    // Valve-заголовки разделов в квадратных скобках: [ General ], [ MAPS ], [ Heroes ]
+    if let Some(inner) = candidate
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        let title = inner.trim();
+        if !title.is_empty()
+            && title.chars().count() <= 60
+            && !title.contains('[')
+            && !title.contains(']')
+            && !title.contains("://")
+        {
+            return Some(title.to_string());
+        }
+    }
+
+    // Короткие отдельные жирные заголовки (в том числе из [h1]/[h2]/[h3] после extract_steam_news_content)
+    if let Some(bold_inner) = unwrapped {
+        let title = bold_inner.trim_end_matches(':').trim();
+        let len = title.chars().count();
+        if (2..=55).contains(&len)
+            && !bold_inner.ends_with('.')
+            && !bold_inner.ends_with('!')
+            && !bold_inner.ends_with('?')
+            && !bold_inner.contains(": ")
+            && !bold_inner.contains("://")
+        {
+            return Some(title.to_string());
+        }
+    }
+
+    None
+}
+
+/// Выделяет жирным короткий префикс до двоеточия в пункте патчноута (например, `Unstable Rift: ...`).
+fn bold_patch_lead_in(text: &str) -> String {
+    let Some((label, rest)) = text.split_once(": ") else {
+        return text.to_string();
+    };
+    let label = label.trim();
+    let rest = rest.trim();
+    let label_chars = label.chars().count();
+    let word_count = label.split_whitespace().count();
+
+    if (2..=36).contains(&label_chars)
+        && (1..=4).contains(&word_count)
+        && rest.chars().count() >= 3
+        && !label.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && !label.contains('*')
+        && !label.contains('[')
+        && !label.contains(']')
+        && !label.contains('(')
+        && !label.contains(')')
+        && !label.contains('/')
+        && !label.to_ascii_lowercase().contains("http")
+    {
+        format!("**{label}:** {rest}")
+    } else {
+        text.to_string()
+    }
+}
+
+fn decode_html_entities(input: &str) -> String {
+    input
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&ldquo;", "\"")
+        .replace("&rdquo;", "\"")
+        .replace("&#39;", "'")
+        .replace("&rsquo;", "'")
+        .replace("&lsquo;", "'")
+        .replace("&ndash;", "-")
+        .replace("&mdash;", "-")
+        .replace("&hellip;", "…")
+        .replace("&#10;", "\n")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Форматирует текст новостей Steam и Deadlock RSS в аккуратный Discord Markdown:
+/// - `[ General ]` / `[ MAPS ]` / `[h1..h3]` -> заголовки `### Раздел` с пустой строкой сверху;
+/// - списки `[*]` / `<li>` / `- ` / `-- ` -> нативные списки Discord `- ` и вложенные `  - `;
+/// - короткие префиксы `Hero:` / `Unstable Rift:` в пунктах выделяются жирным;
+/// - при обрезке по `max_chars` не оставляет «висячих» заголовков без пунктов.
+pub fn format_steam_news_text(raw: &str, max_chars: usize) -> String {
+    let pre = raw
+        .replace(r"\[", &ESCAPED_LBRACKET_SENTINEL.to_string())
+        .replace(r"\]", &ESCAPED_RBRACKET_SENTINEL.to_string());
+    let pre = convert_bbcode_urls(&pre)
+        .replace("[p]", "\n")
+        .replace("[/p]", "\n")
+        .replace("[P]", "\n")
+        .replace("[/P]", "\n")
+        .replace("[list]", "\n")
+        .replace("[/list]", "\n")
+        .replace("[LIST]", "\n")
+        .replace("[/LIST]", "\n")
+        .replace("[olist]", "\n")
+        .replace("[/olist]", "\n")
+        .replace("[hr]", "\n")
+        .replace("[/hr]", "\n")
+        .replace("[*]", "\n- ")
+        .replace("[h1]", "\n### ")
+        .replace("[/h1]", "\n")
+        .replace("[h2]", "\n### ")
+        .replace("[/h2]", "\n")
+        .replace("[h3]", "\n### ")
+        .replace("[/h3]", "\n")
+        .replace("[H1]", "\n### ")
+        .replace("[/H1]", "\n")
+        .replace("[H2]", "\n### ")
+        .replace("[/H2]", "\n")
+        .replace("[H3]", "\n### ")
+        .replace("[/H3]", "\n")
+        .replace("[b]", "**")
+        .replace("[/b]", "**")
+        .replace("[B]", "**")
+        .replace("[/B]", "**")
+        .replace("[i]", "*")
+        .replace("[/i]", "*")
+        .replace("[I]", "*")
+        .replace("[/I]", "*")
+        .replace("[strike]", "~~")
+        .replace("[/strike]", "~~")
+        .replace("<h1>", "\n### ")
+        .replace("</h1>", "\n")
+        .replace("<h2>", "\n### ")
+        .replace("</h2>", "\n")
+        .replace("<h3>", "\n### ")
+        .replace("</h3>", "\n")
+        .replace("<b>", "**")
+        .replace("</b>", "**")
+        .replace("<strong>", "**")
+        .replace("</strong>", "**")
+        .replace("<i>", "*")
+        .replace("</i>", "*")
+        .replace("<em>", "*")
+        .replace("</em>", "*")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("</p>", "\n\n")
+        .replace("</div>", "\n")
+        .replace("</li>", "\n")
+        .replace("<li>", "\n- ");
+
+    let stripped = strip_markup(&pre, true)
+        .replace(ESCAPED_LBRACKET_SENTINEL, "[")
+        .replace(ESCAPED_RBRACKET_SENTINEL, "]");
+    let decoded = decode_html_entities(&stripped);
+
+    let mut formatted_lines: Vec<String> = Vec::new();
+    for raw_line in decoded.lines() {
+        let cleaned = raw_line
+            .replace("****", "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || trimmed == "**" || trimmed == "*" || trimmed == "-" {
+            continue;
+        }
+
+        if let Some(heading) = extract_steam_heading(trimmed) {
+            if !formatted_lines.is_empty() && formatted_lines.last().is_some_and(|l| !l.is_empty())
+            {
+                formatted_lines.push(String::new());
+            }
+            formatted_lines.push(format!("### {heading}"));
+            continue;
+        }
+
+        let formatted_line = if let Some(rest) = trimmed
+            .strip_prefix("-- ")
+            .or_else(|| trimmed.strip_prefix("- -- "))
+            .or_else(|| trimmed.strip_prefix("◦ "))
+        {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                continue;
+            }
+            format!("  - {}", bold_patch_lead_in(rest))
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- - ")
+            .or_else(|| trimmed.strip_prefix("- – "))
+            .or_else(|| trimmed.strip_prefix("- — "))
+            .or_else(|| trimmed.strip_prefix("• - "))
+            .or_else(|| trimmed.strip_prefix("• – "))
+            .or_else(|| trimmed.strip_prefix("• — "))
+            .or_else(|| trimmed.strip_prefix("• "))
+            .or_else(|| trimmed.strip_prefix("- "))
+            .or_else(|| trimmed.strip_prefix("– "))
+            .or_else(|| trimmed.strip_prefix("— "))
+        {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                continue;
+            }
+            format!("- {}", bold_patch_lead_in(rest))
+        } else {
+            trimmed.to_string()
+        };
+
+        formatted_lines.push(formatted_line);
+    }
+
+    let joined = formatted_lines.join("\n");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+
+    let line_budget = max_chars.saturating_sub(2);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut kept_chars = 0usize;
+    for line in &formatted_lines {
+        let line_len = line.chars().count();
+        let next_len = if kept.is_empty() {
+            line_len
+        } else {
+            kept_chars + 1 + line_len
+        };
+        if next_len > line_budget {
+            break;
+        }
+        if !kept.is_empty() {
+            kept_chars += 1;
+        }
+        kept.push(line.as_str());
+        kept_chars += line_len;
+    }
+
+    // Не оставляем висячий заголовок раздела или пустую строку перед многоточием
+    while kept
+        .last()
+        .is_some_and(|l| l.is_empty() || l.starts_with("### "))
+    {
+        kept.pop();
+    }
+
+    if !kept.is_empty() {
+        format!("{}\n…", kept.join("\n"))
+    } else {
+        let truncated: String = joined.chars().take(max_chars - 1).collect();
+        let trimmed = truncated
+            .rfind(' ')
+            .filter(|&idx| idx > 0)
+            .map(|idx| &truncated[..idx])
+            .unwrap_or(&truncated);
+        format!("{}…", trimmed.trim_end())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +635,61 @@ mod tests {
         );
         assert!(body.contains("**Патч**"));
         assert!(!body.contains("[img]"));
+    }
+
+    #[test]
+    fn format_steam_news_formats_sections_bullets_and_lead_ins() {
+        let raw = r#"
+[p]- For one day a year, the people of New York gather.[/p]
+[p][b]\[ General ][/b][/p]
+[list]
+[*]Hero base health reduced by 8%.
+[*]Unstable Rift: Trailing bonuses now reach their max at 20% deficit.
+[*]-- Note: Audio tracks are 6s and 9s.
+[/list]
+[p]\[ MAPS ][/p]
+[p]- Ancient: Fixed a gap near mid. See [url=https://example.com/patch]full notes[/url].[/p]
+"#;
+        let (extracted, _) = extract_steam_news_content(raw);
+        let formatted = format_steam_news_text(&extracted, 1400);
+
+        assert_eq!(
+            formatted,
+            "- For one day a year, the people of New York gather.\n\n\
+             ### General\n\
+             - Hero base health reduced by 8%.\n\
+             - **Unstable Rift:** Trailing bonuses now reach their max at 20% deficit.\n\
+               - **Note:** Audio tracks are 6s and 9s.\n\n\
+             ### MAPS\n\
+             - **Ancient:** Fixed a gap near mid. See [full notes](https://example.com/patch)."
+        );
+    }
+
+    #[test]
+    fn format_steam_news_drops_orphan_heading_on_truncation() {
+        let raw = "[p]\\[ General ][/p][p]- First change[/p][p]\\[ Heroes ][/p][p]- Very long hero description that will not fit into the tight budget[/p]";
+        let (extracted, _) = extract_steam_news_content(raw);
+        let formatted = format_steam_news_text(&extracted, 45);
+        assert!(formatted.chars().count() <= 45, "{formatted:?}");
+        assert!(!formatted.contains("### Heroes"), "{formatted:?}");
+        assert!(formatted.ends_with("\n…"), "{formatted:?}");
+    }
+
+    #[test]
+    fn format_steam_news_preserves_inequality_and_decodes_entities() {
+        let raw = "Damage if HP < 50% &amp; armor &gt; 10 reduced.";
+        let formatted = format_steam_news_text(raw, 200);
+        assert_eq!(formatted, "Damage if HP < 50% & armor > 10 reduced.");
+    }
+
+    #[test]
+    fn strip_trailing_ellipsis_line_works() {
+        let (clean, truncated) = strip_trailing_ellipsis_line("- Line 1\n- Line 2\n…");
+        assert!(truncated);
+        assert_eq!(clean, "- Line 1\n- Line 2");
+
+        let (plain, truncated2) = strip_trailing_ellipsis_line("- Line 1");
+        assert!(!truncated2);
+        assert_eq!(plain, "- Line 1");
     }
 }

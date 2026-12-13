@@ -1,7 +1,7 @@
 use super::DeadlockClient;
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
-use crate::providers::text::{clean_rich_text, extract_steam_news_content};
+use crate::providers::text::{extract_steam_news_content, format_steam_news_text};
 use chrono::DateTime;
 use serde::Deserialize;
 use tracing::warn;
@@ -116,8 +116,8 @@ impl DeadlockClient {
                         category: NewsCategory::from_title_and_url(&i.title, &i.url),
                         url: i.url,
                         title: i.title,
-                        description: clean_rich_text(&cleaned_body, 1400, true, false),
-                        full_description: clean_rich_text(&cleaned_body, 3900, true, false),
+                        description: format_steam_news_text(&cleaned_body, 1400),
+                        full_description: format_steam_news_text(&cleaned_body, 3300),
                         image_url,
                     },
                 )
@@ -157,8 +157,8 @@ fn parse_forum_rss(xml: &str, limit: usize) -> Result<Vec<(i64, NewsArticle)>> {
                 category: NewsCategory::PatchNotes,
                 url,
                 title,
-                description: clean_rich_text(&raw_desc, 1400, true, false),
-                full_description: clean_rich_text(&raw_desc, 3900, true, false),
+                description: format_steam_news_text(&raw_desc, 1400),
+                full_description: format_steam_news_text(&raw_desc, 3300),
                 image_url: None,
             },
         ));
