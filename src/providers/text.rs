@@ -382,11 +382,9 @@ fn extract_steam_heading(line: &str) -> Option<String> {
     None
 }
 
-/// Выделяет жирным короткий префикс до двоеточия в пункте патчноута (например, `Unstable Rift: ...`).
-fn bold_patch_lead_in(text: &str) -> String {
-    let Some((label, rest)) = text.split_once(": ") else {
-        return text.to_string();
-    };
+/// Разбивает пункт патчноута вида `Unstable Rift: ...` на короткий префикс и остаток текста.
+fn split_patch_lead_in(text: &str) -> Option<(&str, &str)> {
+    let (label, rest) = text.split_once(": ")?;
     let label = label.trim();
     let rest = rest.trim();
     let label_chars = label.chars().count();
@@ -404,9 +402,47 @@ fn bold_patch_lead_in(text: &str) -> String {
         && !label.contains('/')
         && !label.to_ascii_lowercase().contains("http")
     {
-        format!("**{label}:** {rest}")
+        Some((label, rest))
     } else {
-        text.to_string()
+        None
+    }
+}
+
+/// Выделяет жирным короткий префикс до двоеточия в пункте патчноута (например, `Unstable Rift: ...`).
+fn bold_patch_lead_in(text: &str) -> String {
+    match split_patch_lead_in(text) {
+        Some((label, rest)) => format!("**{label}:** {rest}"),
+        None => text.to_string(),
+    }
+}
+
+enum ParsedSteamLine {
+    SectionHeading(String),
+    Bullet { label: Option<String>, body: String },
+    SubBullet(String),
+    Plain(String),
+}
+
+enum RenderedSteamLine {
+    Blank,
+    SectionHeading(String),
+    GroupHeading(String),
+    Text(String),
+}
+
+impl RenderedSteamLine {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Blank => "",
+            Self::SectionHeading(s) | Self::GroupHeading(s) | Self::Text(s) => s.as_str(),
+        }
+    }
+
+    fn is_trailing_orphan(&self) -> bool {
+        matches!(
+            self,
+            Self::Blank | Self::SectionHeading(_) | Self::GroupHeading(_)
+        )
     }
 }
 
@@ -431,8 +467,9 @@ fn decode_html_entities(input: &str) -> String {
 /// Форматирует текст новостей Steam и Deadlock RSS в аккуратный Discord Markdown:
 /// - `[ General ]` / `[ MAPS ]` / `[h1..h3]` -> заголовки `### Раздел` с пустой строкой сверху;
 /// - списки `[*]` / `<li>` / `- ` / `-- ` -> нативные списки Discord `- ` и вложенные `  - `;
-/// - короткие префиксы `Hero:` / `Unstable Rift:` в пунктах выделяются жирным;
-/// - при обрезке по `max_chars` не оставляет «висячих» заголовков без пунктов.
+/// - 2+ подряд идущих пункта с одинаковым префиксом (`Apollo:`, `Baba:`) группируются под `**Имя**`;
+/// - одиночные префиксы (`Unstable Rift:`) выделяются жирным внутри пункта;
+/// - при обрезке по `max_chars` не оставляет «висячих» заголовков разделов и групп без пунктов.
 pub fn format_steam_news_text(raw: &str, max_chars: usize) -> String {
     let pre = raw
         .replace(r"\[", &ESCAPED_LBRACKET_SENTINEL.to_string())
@@ -500,7 +537,7 @@ pub fn format_steam_news_text(raw: &str, max_chars: usize) -> String {
         .replace(ESCAPED_RBRACKET_SENTINEL, "]");
     let decoded = decode_html_entities(&stripped);
 
-    let mut formatted_lines: Vec<String> = Vec::new();
+    let mut parsed: Vec<ParsedSteamLine> = Vec::new();
     for raw_line in decoded.lines() {
         let cleaned = raw_line
             .replace("****", "")
@@ -513,25 +550,23 @@ pub fn format_steam_news_text(raw: &str, max_chars: usize) -> String {
         }
 
         if let Some(heading) = extract_steam_heading(trimmed) {
-            if !formatted_lines.is_empty() && formatted_lines.last().is_some_and(|l| !l.is_empty())
-            {
-                formatted_lines.push(String::new());
-            }
-            formatted_lines.push(format!("### {heading}"));
+            parsed.push(ParsedSteamLine::SectionHeading(heading));
             continue;
         }
 
-        let formatted_line = if let Some(rest) = trimmed
+        if let Some(rest) = trimmed
             .strip_prefix("-- ")
             .or_else(|| trimmed.strip_prefix("- -- "))
             .or_else(|| trimmed.strip_prefix("◦ "))
         {
             let rest = rest.trim();
-            if rest.is_empty() {
-                continue;
+            if !rest.is_empty() {
+                parsed.push(ParsedSteamLine::SubBullet(bold_patch_lead_in(rest)));
             }
-            format!("  - {}", bold_patch_lead_in(rest))
-        } else if let Some(rest) = trimmed
+            continue;
+        }
+
+        if let Some(rest) = trimmed
             .strip_prefix("- - ")
             .or_else(|| trimmed.strip_prefix("- – "))
             .or_else(|| trimmed.strip_prefix("- — "))
@@ -544,18 +579,125 @@ pub fn format_steam_news_text(raw: &str, max_chars: usize) -> String {
             .or_else(|| trimmed.strip_prefix("— "))
         {
             let rest = rest.trim();
-            if rest.is_empty() {
-                continue;
+            if !rest.is_empty() {
+                let (label, body) = match split_patch_lead_in(rest) {
+                    Some((lbl, b)) => (Some(lbl.to_string()), b.to_string()),
+                    None => (None, rest.to_string()),
+                };
+                parsed.push(ParsedSteamLine::Bullet { label, body });
             }
-            format!("- {}", bold_patch_lead_in(rest))
-        } else {
-            trimmed.to_string()
-        };
+            continue;
+        }
 
-        formatted_lines.push(formatted_line);
+        parsed.push(ParsedSteamLine::Plain(trimmed.to_string()));
     }
 
-    let joined = formatted_lines.join("\n");
+    let mut rendered: Vec<RenderedSteamLine> = Vec::new();
+    let mut idx = 0usize;
+    let mut prev_was_group = false;
+
+    while idx < parsed.len() {
+        match &parsed[idx] {
+            ParsedSteamLine::SectionHeading(heading) => {
+                if !rendered.is_empty()
+                    && !matches!(rendered.last(), Some(RenderedSteamLine::Blank))
+                {
+                    rendered.push(RenderedSteamLine::Blank);
+                }
+                rendered.push(RenderedSteamLine::SectionHeading(format!("### {heading}")));
+                prev_was_group = false;
+                idx += 1;
+            }
+            ParsedSteamLine::Bullet {
+                label: Some(group_label),
+                ..
+            } => {
+                let mut end = idx;
+                let mut primary_count = 0usize;
+                while end < parsed.len() {
+                    match &parsed[end] {
+                        ParsedSteamLine::Bullet {
+                            label: Some(lbl), ..
+                        } if lbl == group_label => {
+                            primary_count += 1;
+                            end += 1;
+                        }
+                        ParsedSteamLine::SubBullet(_) if primary_count > 0 => {
+                            end += 1;
+                        }
+                        _ => break,
+                    }
+                }
+
+                if primary_count >= 2 {
+                    if let Some(last) = rendered.last() {
+                        if !matches!(
+                            last,
+                            RenderedSteamLine::Blank | RenderedSteamLine::SectionHeading(_)
+                        ) {
+                            rendered.push(RenderedSteamLine::Blank);
+                        }
+                    }
+                    rendered.push(RenderedSteamLine::GroupHeading(format!(
+                        "**{group_label}**"
+                    )));
+                    for item in &parsed[idx..end] {
+                        match item {
+                            ParsedSteamLine::Bullet { body, .. } => {
+                                rendered.push(RenderedSteamLine::Text(format!("- {body}")));
+                            }
+                            ParsedSteamLine::SubBullet(sub) => {
+                                rendered.push(RenderedSteamLine::Text(format!("  - {sub}")));
+                            }
+                            _ => {}
+                        }
+                    }
+                    prev_was_group = true;
+                    idx = end;
+                } else {
+                    if prev_was_group && !matches!(rendered.last(), Some(RenderedSteamLine::Blank))
+                    {
+                        rendered.push(RenderedSteamLine::Blank);
+                    }
+                    if let ParsedSteamLine::Bullet {
+                        label: Some(lbl),
+                        body,
+                    } = &parsed[idx]
+                    {
+                        rendered.push(RenderedSteamLine::Text(format!("- **{lbl}:** {body}")));
+                    }
+                    prev_was_group = false;
+                    idx += 1;
+                }
+            }
+            ParsedSteamLine::Bullet { label: None, body } => {
+                if prev_was_group && !matches!(rendered.last(), Some(RenderedSteamLine::Blank)) {
+                    rendered.push(RenderedSteamLine::Blank);
+                }
+                rendered.push(RenderedSteamLine::Text(format!("- {body}")));
+                prev_was_group = false;
+                idx += 1;
+            }
+            ParsedSteamLine::SubBullet(sub) => {
+                rendered.push(RenderedSteamLine::Text(format!("  - {sub}")));
+                idx += 1;
+            }
+            ParsedSteamLine::Plain(line) => {
+                if prev_was_group && !matches!(rendered.last(), Some(RenderedSteamLine::Blank)) {
+                    rendered.push(RenderedSteamLine::Blank);
+                }
+                rendered.push(RenderedSteamLine::Text(line.clone()));
+                prev_was_group = false;
+                idx += 1;
+            }
+        }
+    }
+
+    let joined: String = rendered
+        .iter()
+        .map(RenderedSteamLine::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
     if joined.chars().count() <= max_chars {
         return joined;
     }
@@ -567,10 +709,10 @@ pub fn format_steam_news_text(raw: &str, max_chars: usize) -> String {
     }
 
     let line_budget = max_chars.saturating_sub(2);
-    let mut kept: Vec<&str> = Vec::new();
+    let mut kept: Vec<&RenderedSteamLine> = Vec::new();
     let mut kept_chars = 0usize;
-    for line in &formatted_lines {
-        let line_len = line.chars().count();
+    for line in &rendered {
+        let line_len = line.as_str().chars().count();
         let next_len = if kept.is_empty() {
             line_len
         } else {
@@ -582,20 +724,22 @@ pub fn format_steam_news_text(raw: &str, max_chars: usize) -> String {
         if !kept.is_empty() {
             kept_chars += 1;
         }
-        kept.push(line.as_str());
+        kept.push(line);
         kept_chars += line_len;
     }
 
-    // Не оставляем висячий заголовок раздела или пустую строку перед многоточием
-    while kept
-        .last()
-        .is_some_and(|l| l.is_empty() || l.starts_with("### "))
-    {
+    // Не оставляем висячий заголовок раздела/группы или пустую строку перед многоточием
+    while kept.last().is_some_and(|l| l.is_trailing_orphan()) {
         kept.pop();
     }
 
     if !kept.is_empty() {
-        format!("{}\n…", kept.join("\n"))
+        let body = kept
+            .iter()
+            .map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{body}\n…")
     } else {
         let truncated: String = joined.chars().take(max_chars - 1).collect();
         let trimmed = truncated
@@ -695,5 +839,53 @@ mod tests {
         let (plain, truncated2) = strip_trailing_ellipsis_line("- Line 1");
         assert!(!truncated2);
         assert_eq!(plain, "- Line 1");
+    }
+
+    #[test]
+    fn format_steam_news_groups_consecutive_hero_prefixes() {
+        let raw = r#"
+[list]
+[*]Apollo: Riposte - Now procs on melee hits
+[*]Apollo: Riposte - Cooldown reduced from 22s to 20s
+[*]Mirage: Solo adjustment
+[*]Baba: Base bullet resistance increased from -7% to -4%
+[*]Baba: Threadsap - Cooldown reduced from 28s to 26s
+[*]-- Note: Applies at all ranks
+[/list]
+"#;
+        let (extracted, _) = extract_steam_news_content(raw);
+        let formatted = format_steam_news_text(&extracted, 1400);
+
+        let expected = [
+            "**Apollo**",
+            "- Riposte - Now procs on melee hits",
+            "- Riposte - Cooldown reduced from 22s to 20s",
+            "",
+            "- **Mirage:** Solo adjustment",
+            "",
+            "**Baba**",
+            "- Base bullet resistance increased from -7% to -4%",
+            "- Threadsap - Cooldown reduced from 28s to 26s",
+            "  - **Note:** Applies at all ranks",
+        ]
+        .join("\n");
+
+        assert_eq!(formatted, expected);
+    }
+
+    #[test]
+    fn format_steam_news_drops_orphan_group_heading_on_truncation() {
+        let raw = r#"
+- Apollo: Change one
+- Apollo: Change two
+- Baba: Very long description that will not fit into the budget
+- Baba: Second change
+"#;
+        // "**Apollo**\n- Change one\n- Change two" = 10 + 1 + 12 + 1 + 12 = 36 chars.
+        // + "\n\n**Baba**" = 46 chars. Budget 52 fits "**Baba**" (46 <= 50), but NOT Baba's first bullet (46 + 1 + 57 = 104).
+        let formatted = format_steam_news_text(raw, 52);
+        assert!(formatted.chars().count() <= 52, "{formatted:?}");
+        assert!(!formatted.contains("**Baba**"), "{formatted:?}");
+        assert!(formatted.ends_with("\n…"), "{formatted:?}");
     }
 }
