@@ -653,16 +653,20 @@ mod tests {
         let (extracted, _) = extract_steam_news_content(raw);
         let formatted = format_steam_news_text(&extracted, 1400);
 
-        assert_eq!(
-            formatted,
-            "- For one day a year, the people of New York gather.\n\n\
-             ### General\n\
-             - Hero base health reduced by 8%.\n\
-             - **Unstable Rift:** Trailing bonuses now reach their max at 20% deficit.\n\
-               - **Note:** Audio tracks are 6s and 9s.\n\n\
-             ### MAPS\n\
-             - **Ancient:** Fixed a gap near mid. See [full notes](https://example.com/patch)."
-        );
+        let expected = [
+            "- For one day a year, the people of New York gather.",
+            "",
+            "### General",
+            "- Hero base health reduced by 8%.",
+            "- **Unstable Rift:** Trailing bonuses now reach their max at 20% deficit.",
+            "  - **Note:** Audio tracks are 6s and 9s.",
+            "",
+            "### MAPS",
+            "- **Ancient:** Fixed a gap near mid. See [full notes](https://example.com/patch).",
+        ]
+        .join("\n");
+
+        assert_eq!(formatted, expected);
     }
 
     #[test]
