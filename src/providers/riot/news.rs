@@ -2,11 +2,24 @@ use super::RiotClient;
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
 use crate::providers::text::{clean_rich_text, is_ui_boilerplate};
+use crate::storage::BotLocale;
 use serde_json::Value;
 
 impl RiotClient {
     pub async fn fetch_latest_news(&self, limit: usize) -> Result<Vec<NewsArticle>> {
-        let url = format!("https://www.leagueoflegends.com/{}/news/", self.news_locale);
+        self.fetch_latest_news_for_locale(self.default_locale(), limit)
+            .await
+    }
+
+    pub async fn fetch_latest_news_for_locale(
+        &self,
+        locale: BotLocale,
+        limit: usize,
+    ) -> Result<Vec<NewsArticle>> {
+        let url = format!(
+            "https://www.leagueoflegends.com/{}/news/",
+            locale.riot_news_locale()
+        );
         let html = self.get_text_with_retry(&url, false).await?;
 
         let next_data = parse_next_data(&html)?;

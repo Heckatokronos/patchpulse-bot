@@ -40,7 +40,7 @@ impl Config {
 
         let news_locale = env::var("RIOT_NEWS_LOCALE")
             .or_else(|_| env::var("NEWS_LOCALE"))
-            .unwrap_or_else(|_| "ru-ru".into());
+            .unwrap_or_else(|_| "en-us".into());
 
         Self {
             discord_token: env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN не задан в .env"),

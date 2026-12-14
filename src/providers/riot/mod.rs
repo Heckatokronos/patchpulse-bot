@@ -6,6 +6,7 @@ pub mod status;
 use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS};
 use crate::error::{BotError, Result};
 use crate::providers::text::truncate_with_ellipsis;
+use crate::storage::BotLocale;
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 
-type ChampionNameCache = Option<(Instant, HashMap<i32, String>)>;
+type ChampionNameCache = HashMap<&'static str, (Instant, HashMap<i32, String>)>;
 
 #[derive(Clone)]
 pub struct RiotClient {
@@ -40,18 +41,12 @@ impl RiotClient {
             platform: platform.trim().to_lowercase(),
             news_locale: news_locale.trim().to_string(),
             article_cache: Arc::new(RwLock::new(HashMap::new())),
-            champion_names: Arc::new(RwLock::new(None)),
+            champion_names: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    pub(crate) fn ddragon_locale(&self) -> &'static str {
-        match self.news_locale.to_lowercase().as_str() {
-            "ru-ru" => "ru_RU",
-            "en-us" => "en_US",
-            "en-gb" => "en_GB",
-            "ko-kr" => "ko_KR",
-            _ => "en_US",
-        }
+    pub fn default_locale(&self) -> BotLocale {
+        BotLocale::from_code(&self.news_locale)
     }
 
     pub async fn fetch_live_patch_version(&self) -> Result<String> {

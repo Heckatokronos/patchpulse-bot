@@ -1,52 +1,100 @@
-use crate::discord::Context;
+use crate::discord::{resolve_ctx_locale, Context};
 use crate::error::BotError;
-use crate::storage::LolNewsFilter;
+use crate::storage::{BotLocale, LolNewsFilter};
 use serenity::all::{Channel, ChannelId, Role, RoleId};
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum LolFilterChoice {
-    #[name = "Все новости LoL"]
+    #[name = "All LoL news"]
     All,
-    #[name = "Только патчноуты и разработка"]
+    #[name = "Patch notes & dev blogs only"]
     PatchAndDevOnly,
 }
 
-/// Настроить каналы, роли для пинга, TTS-доступ, ветки и фильтры новостей
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum LanguageChoice {
+    #[name = "English"]
+    En,
+    #[name = "Русский (Russian)"]
+    Ru,
+}
+
+impl From<LanguageChoice> for BotLocale {
+    fn from(choice: LanguageChoice) -> Self {
+        match choice {
+            LanguageChoice::En => BotLocale::En,
+            LanguageChoice::Ru => BotLocale::Ru,
+        }
+    }
+}
+
+/// Set the server language for bot replies, LoL news, server status, and rotations
+#[poise::command(slash_command, guild_only, required_permissions = "ADMINISTRATOR")]
+pub async fn language(
+    ctx: Context<'_>,
+    #[description = "Language for news, Riot API data, and bot messages"] language: LanguageChoice,
+) -> Result<(), BotError> {
+    let guild_id = ctx.guild_id().expect("Guild-only command");
+    let next_locale: BotLocale = language.into();
+
+    ctx.data()
+        .store
+        .update_guild_settings(guild_id, |s| {
+            s.locale = next_locale;
+        })
+        .await?;
+
+    let msg = match next_locale {
+        BotLocale::En => "✅ Server language set to **English** (`en-us`).\n\
+            All bot replies, Riot server status, champion rotations, and future League of Legends news will be in English.\n\
+            -# Tip: run `/news game:League of Legends reset_cache:True` if you want to repost the latest LoL articles right away.",
+        BotLocale::Ru => "✅ Язык сервера переключён на **Русский** (`ru-ru`).\n\
+            Ответы бота, статус серверов Riot, ротация чемпионов и новые новости League of Legends теперь будут на русском.\n\
+            -# Подсказка: выполните `/news game:League of Legends reset_cache:True`, чтобы сразу перевыгрузить свежие новости LoL на русском.",
+    };
+
+    ctx.say(msg).await?;
+    Ok(())
+}
+
+/// Configure game channels, ping roles, TTS access, threads, news filter, and server language
 #[poise::command(slash_command, guild_only, required_permissions = "ADMINISTRATOR")]
 #[allow(clippy::too_many_arguments)]
 pub async fn setup(
     ctx: Context<'_>,
-    #[description = "Текстовый канал для новостей, Clash и статуса LoL"]
+    #[description = "Text channel for LoL news, Clash, and server status"]
     #[channel_types("Text")]
     lol_channel: Option<Channel>,
 
-    #[description = "Голосовой канал для событий Clash (необязательно)"]
+    #[description = "Voice channel for scheduled Clash events (optional)"]
     #[channel_types("Voice")]
     clash_voice: Option<Channel>,
 
-    #[description = "Текстовый канал для патчноутов Deadlock"]
+    #[description = "Text channel for Deadlock patch notes"]
     #[channel_types("Text")]
     deadlock_channel: Option<Channel>,
 
-    #[description = "Текстовый канал для патчноутов Counter-Strike 2"]
+    #[description = "Text channel for Counter-Strike 2 patch notes"]
     #[channel_types("Text")]
     cs2_channel: Option<Channel>,
 
-    #[description = "Роль для пинга при выходе патчноутов"] patch_role: Option<Role>,
+    #[description = "Role to ping on major patch notes"] patch_role: Option<Role>,
 
-    #[description = "Роль для пинга на анонсы и напоминания Clash"] clash_role: Option<Role>,
+    #[description = "Role to ping on Clash announcements and reminders"] clash_role: Option<Role>,
 
-    #[description = "Роль, которой разрешено озвучивать текст через TTS"] tts_role: Option<Role>,
+    #[description = "Role allowed to use voice TTS"] tts_role: Option<Role>,
 
-    #[description = "Какие новости LoL публиковать"] lol_filter: Option<LolFilterChoice>,
+    #[description = "Which LoL news categories to publish"] lol_filter: Option<LolFilterChoice>,
 
-    #[description = "Создавать ветки обсуждения под патчноутами"] auto_threads: Option<bool>,
+    #[description = "Create discussion threads under major patch notes"] auto_threads: Option<bool>,
 
-    #[description = "Сбросить невыбранные каналы и роли (по умолчанию: нет)"] clear_unset: Option<
-        bool,
+    #[description = "Server language for bot replies and Riot API data"] language: Option<
+        LanguageChoice,
     >,
+
+    #[description = "Clear omitted channels and roles (default: false)"] clear_unset: Option<bool>,
 ) -> Result<(), BotError> {
-    let guild_id = ctx.guild_id().expect("Команда только для сервера");
+    let guild_id = ctx.guild_id().expect("Guild-only command");
     let reset_missing = clear_unset.unwrap_or(false);
 
     let settings = ctx
@@ -95,24 +143,41 @@ pub async fn setup(
             if let Some(threads) = auto_threads {
                 s.auto_threads = threads;
             }
+
+            if let Some(lang) = language {
+                s.locale = lang.into();
+            }
         })
         .await?;
 
+    let locale = if language.is_some() {
+        settings.locale
+    } else {
+        resolve_ctx_locale(ctx).await
+    };
+
+    let empty_ch = match locale {
+        BotLocale::Ru => "*не задан*",
+        BotLocale::En => "*not set*",
+    };
     let fmt_ch = |id: Option<ChannelId>| {
         id.map(|c| format!("<#{c}>"))
-            .unwrap_or_else(|| "*не задан*".into())
+            .unwrap_or_else(|| empty_ch.into())
     };
     let fmt_role = |id: Option<RoleId>, empty_label: &str| {
         id.map(|r| format!("<@&{r}>"))
             .unwrap_or_else(|| empty_label.into())
     };
-    let filter_label = match settings.lol_news_filter {
-        LolNewsFilter::All => "Все новости LoL",
-        LolNewsFilter::PatchAndDevOnly => "Только патчноуты и разработка",
-    };
 
-    ctx.say(format!(
-        "**Текущие настройки PatchPulse для этого сервера:**\n\
+    let response = match locale {
+        BotLocale::Ru => {
+            let filter_label = match settings.lol_news_filter {
+                LolNewsFilter::All => "Все новости LoL",
+                LolNewsFilter::PatchAndDevOnly => "Только патчноуты и разработка",
+            };
+            format!(
+                "**Текущие настройки PatchPulse для этого сервера:**\n\
+- Язык сервера: **{}** (`{}`)\n\
 - Новости, Clash и статус LoL: {}\n\
 - Голосовой канал Clash: {}\n\
 - Новости Deadlock: {}\n\
@@ -122,21 +187,55 @@ pub async fn setup(
 - Доступ к TTS: {}\n\
 - Авто-ветки под патчами: **{}**\n\
 - Фильтр новостей LoL: **{}**",
-        fmt_ch(settings.lol_channel),
-        fmt_ch(settings.clash_voice_channel),
-        fmt_ch(settings.deadlock_channel),
-        fmt_ch(settings.cs2_channel),
-        fmt_role(settings.patch_role, "*без пинга*"),
-        fmt_role(settings.clash_role, "*без пинга*"),
-        fmt_role(settings.tts_role, "*все участники*"),
-        if settings.auto_threads {
-            "вкл"
-        } else {
-            "выкл"
-        },
-        filter_label,
-    ))
-    .await?;
+                settings.locale.display_name(),
+                settings.locale.riot_news_locale(),
+                fmt_ch(settings.lol_channel),
+                fmt_ch(settings.clash_voice_channel),
+                fmt_ch(settings.deadlock_channel),
+                fmt_ch(settings.cs2_channel),
+                fmt_role(settings.patch_role, "*без пинга*"),
+                fmt_role(settings.clash_role, "*без пинга*"),
+                fmt_role(settings.tts_role, "*все участники*"),
+                if settings.auto_threads {
+                    "вкл"
+                } else {
+                    "выкл"
+                },
+                filter_label,
+            )
+        }
+        BotLocale::En => {
+            let filter_label = match settings.lol_news_filter {
+                LolNewsFilter::All => "All LoL news",
+                LolNewsFilter::PatchAndDevOnly => "Patch notes & dev blogs only",
+            };
+            format!(
+                "**Current PatchPulse settings for this server:**\n\
+- Server language: **{}** (`{}`)\n\
+- LoL news, Clash & status: {}\n\
+- Clash voice channel: {}\n\
+- Deadlock news: {}\n\
+- CS2 news: {}\n\
+- Patch notes ping: {}\n\
+- Clash ping: {}\n\
+- TTS access role: {}\n\
+- Auto-threads on patches: **{}**\n\
+- LoL news filter: **{}**",
+                settings.locale.display_name(),
+                settings.locale.riot_news_locale(),
+                fmt_ch(settings.lol_channel),
+                fmt_ch(settings.clash_voice_channel),
+                fmt_ch(settings.deadlock_channel),
+                fmt_ch(settings.cs2_channel),
+                fmt_role(settings.patch_role, "*no ping*"),
+                fmt_role(settings.clash_role, "*no ping*"),
+                fmt_role(settings.tts_role, "*everyone*"),
+                if settings.auto_threads { "on" } else { "off" },
+                filter_label,
+            )
+        }
+    };
 
+    ctx.say(response).await?;
     Ok(())
 }

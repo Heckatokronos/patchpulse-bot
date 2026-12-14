@@ -3,8 +3,10 @@ use crate::models::{
     AlertSeverity, BotMetrics, ChampionRotation, ClashPhaseEvent, Game, NewsArticle, NewsCategory,
     StatusAlert,
 };
+use crate::storage::BotLocale;
 use chrono::Utc;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
@@ -96,12 +98,17 @@ impl From<&ClashPhaseEvent> for PublicClashEvent {
 }
 
 #[derive(Debug, Clone, Default)]
-struct SnapshotInner {
+struct LocalizedSnapshot {
     status_alerts: Vec<PublicStatusAlert>,
     status_updated_at: Option<i64>,
     rotation: Option<PublicRotation>,
-    clash: Vec<PublicClashEvent>,
     lol_news: Vec<PublicArticle>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SnapshotInner {
+    by_locale: HashMap<BotLocale, LocalizedSnapshot>,
+    clash: Vec<PublicClashEvent>,
     deadlock_news: Vec<PublicArticle>,
     cs2_news: Vec<PublicArticle>,
 }
@@ -118,20 +125,26 @@ impl PublicSnapshot {
         Self::default()
     }
 
-    pub fn set_status(&self, alerts: &[StatusAlert]) {
+    pub fn set_status_for_locale(&self, locale: BotLocale, alerts: &[StatusAlert]) {
         if let Ok(mut g) = self.inner.write() {
-            g.status_alerts = alerts
+            let entry = g.by_locale.entry(locale).or_default();
+            entry.status_alerts = alerts
                 .iter()
                 .take(MAX_PUBLIC_ALERTS)
                 .map(PublicStatusAlert::from)
                 .collect();
-            g.status_updated_at = Some(Utc::now().timestamp());
+            entry.status_updated_at = Some(Utc::now().timestamp());
         }
     }
 
-    pub fn set_rotation(&self, rotation: &ChampionRotation) {
+    pub fn set_status(&self, alerts: &[StatusAlert]) {
+        self.set_status_for_locale(BotLocale::En, alerts);
+    }
+
+    pub fn set_rotation_for_locale(&self, locale: BotLocale, rotation: &ChampionRotation) {
         if let Ok(mut g) = self.inner.write() {
-            g.rotation = Some(PublicRotation {
+            let entry = g.by_locale.entry(locale).or_default();
+            entry.rotation = Some(PublicRotation {
                 free_champions: rotation.free_champions.clone(),
                 new_player_champions: rotation.new_player_champions.clone(),
                 max_new_player_level: rotation.max_new_player_level,
@@ -140,13 +153,24 @@ impl PublicSnapshot {
         }
     }
 
+    pub fn set_rotation(&self, rotation: &ChampionRotation) {
+        self.set_rotation_for_locale(BotLocale::En, rotation);
+    }
+
     pub fn rotation_is_stale(&self, max_age_secs: i64) -> bool {
         let now = Utc::now().timestamp();
         self.inner
             .read()
             .ok()
-            .and_then(|g| g.rotation.as_ref().map(|r| now - r.updated_at_unix))
-            .map(|age| age >= max_age_secs)
+            .map(|g| {
+                BotLocale::ALL.iter().any(|loc| {
+                    g.by_locale
+                        .get(loc)
+                        .and_then(|s| s.rotation.as_ref())
+                        .map(|r| now - r.updated_at_unix >= max_age_secs)
+                        .unwrap_or(true)
+                })
+            })
             .unwrap_or(true)
     }
 
@@ -160,6 +184,17 @@ impl PublicSnapshot {
         }
     }
 
+    pub fn set_lol_news_for_locale(&self, locale: BotLocale, articles: &[NewsArticle]) {
+        if let Ok(mut g) = self.inner.write() {
+            let mapped: Vec<PublicArticle> = articles
+                .iter()
+                .take(MAX_PUBLIC_ARTICLES_PER_GAME)
+                .map(PublicArticle::from)
+                .collect();
+            g.by_locale.entry(locale).or_default().lol_news = mapped;
+        }
+    }
+
     pub fn set_news(&self, game: Game, articles: &[NewsArticle]) {
         if let Ok(mut g) = self.inner.write() {
             let mapped: Vec<PublicArticle> = articles
@@ -168,15 +203,46 @@ impl PublicSnapshot {
                 .map(PublicArticle::from)
                 .collect();
             match game {
-                Game::LeagueOfLegends => g.lol_news = mapped,
+                Game::LeagueOfLegends => {
+                    g.by_locale.entry(BotLocale::En).or_default().lol_news = mapped;
+                }
                 Game::Deadlock => g.deadlock_news = mapped,
                 Game::CounterStrike2 => g.cs2_news = mapped,
             }
         }
     }
 
-    pub fn build_overview_json(&self, metrics: &BotMetrics, riot_platform: &str) -> String {
+    pub fn build_overview_json(
+        &self,
+        metrics: &BotMetrics,
+        riot_platform: &str,
+        locale: BotLocale,
+    ) -> String {
         let snap = self.inner.read().map(|g| g.clone()).unwrap_or_default();
+        let fallback_loc = match locale {
+            BotLocale::En => BotLocale::Ru,
+            BotLocale::Ru => BotLocale::En,
+        };
+        let loc_data = snap
+            .by_locale
+            .get(&locale)
+            .or_else(|| snap.by_locale.get(&fallback_loc))
+            .cloned()
+            .unwrap_or_default();
+        let lol_news = if !loc_data.lol_news.is_empty() {
+            loc_data.lol_news
+        } else {
+            snap.by_locale
+                .get(&fallback_loc)
+                .map(|s| s.lol_news.clone())
+                .unwrap_or_default()
+        };
+        let rotation = loc_data.rotation.or_else(|| {
+            snap.by_locale
+                .get(&fallback_loc)
+                .and_then(|s| s.rotation.clone())
+        });
+
         let guilds_count = metrics.presence.read().map(|p| p.guilds_count).unwrap_or(0);
         let last_poll_unix = metrics
             .last_poll_at
@@ -185,6 +251,7 @@ impl PublicSnapshot {
             .and_then(|g| g.map(|dt| dt.timestamp()));
 
         let payload = serde_json::json!({
+            "locale": locale.code(),
             "bot": {
                 "version": APP_VERSION,
                 "uptime_secs": metrics.started_at.elapsed().as_secs(),
@@ -200,13 +267,13 @@ impl PublicSnapshot {
             },
             "status": {
                 "platform": riot_platform,
-                "alerts": snap.status_alerts,
-                "updated_at_unix": snap.status_updated_at,
+                "alerts": loc_data.status_alerts,
+                "updated_at_unix": loc_data.status_updated_at,
             },
-            "rotation": snap.rotation,
+            "rotation": rotation,
             "clash": snap.clash,
             "news": {
-                "lol": snap.lol_news,
+                "lol": lol_news,
                 "deadlock": snap.deadlock_news,
                 "cs2": snap.cs2_news,
             }
@@ -214,6 +281,20 @@ impl PublicSnapshot {
 
         payload.to_string()
     }
+}
+
+fn parse_query_locale(raw_target: &str) -> BotLocale {
+    let Some((_, query)) = raw_target.split_once('?') else {
+        return BotLocale::En;
+    };
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case("locale") || k.eq_ignore_ascii_case("lang") {
+                return BotLocale::from_code(v);
+            }
+        }
+    }
+    BotLocale::En
 }
 
 /// Сравнение токена за постоянное время (защита от timing-атак).
@@ -395,7 +476,8 @@ async fn handle_connection(
 
     match path {
         "/api/v1/public/overview" => {
-            let body = snapshot.build_overview_json(&metrics, &riot_platform);
+            let locale = parse_query_locale(raw_target);
+            let body = snapshot.build_overview_json(&metrics, &riot_platform, locale);
             let _ = write_json_response(&mut stream, "200 OK", &body).await;
         }
         _ => {
@@ -516,6 +598,30 @@ mod tests {
                 image_url: None,
             }],
         );
+        snap.set_lol_news_for_locale(
+            BotLocale::En,
+            &[NewsArticle {
+                game: Game::LeagueOfLegends,
+                category: NewsCategory::PatchNotes,
+                url: "https://www.leagueoflegends.com/en-us/news/patch-26-24/".into(),
+                title: "Patch 26.24 Notes".into(),
+                description: "English notes".into(),
+                full_description: "English notes".into(),
+                image_url: None,
+            }],
+        );
+        snap.set_lol_news_for_locale(
+            BotLocale::Ru,
+            &[NewsArticle {
+                game: Game::LeagueOfLegends,
+                category: NewsCategory::PatchNotes,
+                url: "https://www.leagueoflegends.com/ru-ru/news/patch-26-24/".into(),
+                title: "Обновление 26.24".into(),
+                description: "Русские заметки".into(),
+                full_description: "Русские заметки".into(),
+                image_url: None,
+            }],
+        );
         let metrics = Arc::new(BotMetrics::new());
         let (tx, rx) = watch::channel(false);
 
@@ -553,7 +659,16 @@ mod tests {
         .await;
         assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
         assert!(ok.contains("Minor Update"), "{ok}");
+        assert!(ok.contains("Patch 26.24 Notes"), "{ok}");
         assert!(ok.contains("X-Content-Type-Options: nosniff"), "{ok}");
+
+        let ok_ru = send_raw(
+            addr,
+            "GET /api/v1/public/overview?locale=ru HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Internal-Token: top-secret-123\r\n\r\n",
+        )
+        .await;
+        assert!(ok_ru.starts_with("HTTP/1.1 200 OK"), "{ok_ru}");
+        assert!(ok_ru.contains("Обновление 26.24"), "{ok_ru}");
 
         let _ = tx.send(true);
         let _ = handle.await;

@@ -6,7 +6,7 @@ use super::interactions::{InteractionStore, READ_ARTICLE_PREFIX};
 use crate::error::{BotError, Result};
 use crate::models::{AlertSeverity, ClashPhaseEvent, Game, NewsArticle, NewsCategory, StatusAlert};
 use crate::providers::text::{strip_trailing_ellipsis_line, truncate_with_ellipsis};
-use crate::storage::{GuildSettings, LolNewsFilter, StateStore};
+use crate::storage::{BotLocale, GuildSettings, LolNewsFilter, StateStore};
 use chrono::{Duration, Utc};
 use serenity::all::{
     AutoArchiveDuration, ChannelId, CreateScheduledEvent, CreateThread, EditScheduledEvent,
@@ -63,17 +63,35 @@ impl<'a> DiscordPublisher<'a> {
         Self { http }
     }
 
-    pub async fn publish_status(&self, channel: ChannelId, alert: &StatusAlert) -> Result<()> {
-        let (badge, color) = match alert.severity {
-            AlertSeverity::Incident => ("🔴 Инцидент", 0xED4245),
-            AlertSeverity::Maintenance => ("🛠️ Техработы", 0xFEE75C),
+    pub async fn publish_status(
+        &self,
+        channel: ChannelId,
+        alert: &StatusAlert,
+        locale: BotLocale,
+    ) -> Result<()> {
+        let (badge, color) = match (locale, &alert.severity) {
+            (BotLocale::Ru, AlertSeverity::Incident) => ("🔴 Инцидент", 0xED4245),
+            (BotLocale::Ru, AlertSeverity::Maintenance) => ("🛠️ Техработы", 0xFEE75C),
+            (BotLocale::En, AlertSeverity::Incident) => ("🔴 Incident", 0xED4245),
+            (BotLocale::En, AlertSeverity::Maintenance) => ("🛠️ Maintenance", 0xFEE75C),
         };
         let now_unix = Utc::now().timestamp();
         let title = truncate_with_ellipsis(&alert.title, 200);
         let desc = if alert.description.trim().is_empty() {
-            "Подробности доступны на странице статуса Riot Games.".to_string()
+            match locale {
+                BotLocale::Ru => "Подробности доступны на странице статуса Riot Games.".to_string(),
+                BotLocale::En => "Details are available on the Riot Games status page.".to_string(),
+            }
         } else {
             truncate_with_ellipsis(&alert.description, 3000)
+        };
+        let status_btn = match locale {
+            BotLocale::Ru => "Статус Riot",
+            BotLocale::En => "Riot Status",
+        };
+        let footer = match locale {
+            BotLocale::Ru => format!("-# League of Legends • Статус серверов • <t:{now_unix}:R>"),
+            BotLocale::En => format!("-# League of Legends • Server Status • <t:{now_unix}:R>"),
         };
 
         let header = if alert.status_url.starts_with("http://")
@@ -83,7 +101,7 @@ impl<'a> DiscordPublisher<'a> {
                 vec![text_display(format!(
                     "-# {badge} • League of Legends\n### {title}"
                 ))],
-                button_link(&alert.status_url, "Статус Riot"),
+                button_link(&alert.status_url, status_btn),
             )
         } else {
             text_display(format!("-# {badge} • League of Legends\n### {title}"))
@@ -95,9 +113,7 @@ impl<'a> DiscordPublisher<'a> {
                 header,
                 separator(true, 1),
                 text_display(desc),
-                text_display(format!(
-                    "-# League of Legends • Статус серверов • <t:{now_unix}:R>"
-                )),
+                text_display(footer),
             ],
         );
 
@@ -105,20 +121,33 @@ impl<'a> DiscordPublisher<'a> {
         Ok(())
     }
 
-    pub async fn publish_riot_key_alert(&self, channel: ChannelId) -> Result<()> {
+    pub async fn publish_riot_key_alert(
+        &self,
+        channel: ChannelId,
+        locale: BotLocale,
+    ) -> Result<()> {
         let now_unix = Utc::now().timestamp();
+        let (head, body, foot) = match locale {
+            BotLocale::Ru => (
+                "-# Системное уведомление • PatchPulse\n### ⚠️ Истёк или отклоняется Riot API Key",
+                "Riot API вернул ошибку **401/403 Forbidden**.\n\
+                Проверка расписания Clash, статуса серверов и ротации чемпионов временно недоступна, пока ключ `RIOT_API_KEY` в `.env` на сервере не будет обновлён.",
+                format!("-# Зафиксировано <t:{now_unix}:R>"),
+            ),
+            BotLocale::En => (
+                "-# System Notice • PatchPulse\n### ⚠️ Riot API Key expired or rejected",
+                "Riot API returned **401/403 Forbidden**.\n\
+                Clash schedules, server status, and champion rotations are temporarily unavailable until `RIOT_API_KEY` is refreshed on the host.",
+                format!("-# Detected <t:{now_unix}:R>"),
+            ),
+        };
         let card = container(
             0xED4245,
             vec![
-                text_display(
-                    "-# Системное уведомление • PatchPulse\n### ⚠️ Истёк или отклоняется Riot API Key",
-                ),
+                text_display(head),
                 separator(true, 1),
-                text_display(
-                    "Riot API вернул ошибку **401/403 Forbidden**.\n\
-                    Проверка расписания Clash, статуса серверов и ротации чемпионов временно недоступна, пока ключ `RIOT_API_KEY` в `.env` на сервере не будет обновлён.",
-                ),
-                text_display(format!("-# Зафиксировано <t:{now_unix}:R>")),
+                text_display(body),
+                text_display(foot),
             ],
         );
 
@@ -126,14 +155,21 @@ impl<'a> DiscordPublisher<'a> {
         Ok(())
     }
 
-    fn format_clash_description(event: &ClashPhaseEvent) -> String {
+    fn format_clash_description(event: &ClashPhaseEvent, locale: BotLocale) -> String {
         let reg_unix = event.registration_time.timestamp();
         let start_unix = event.start_time.timestamp();
-        format!(
-            "Открыта регистрация на ближайший турнир Clash в League of Legends!\n\n\
-            **Подтверждение составов:** <t:{reg_unix}:F> (<t:{reg_unix}:R>)\n\
-            **Начало матчей:** <t:{start_unix}:F> (<t:{start_unix}:R>)"
-        )
+        match locale {
+            BotLocale::Ru => format!(
+                "Открыта регистрация на ближайший турнир Clash в League of Legends!\n\n\
+                **Подтверждение составов:** <t:{reg_unix}:F> (<t:{reg_unix}:R>)\n\
+                **Начало матчей:** <t:{start_unix}:F> (<t:{start_unix}:R>)"
+            ),
+            BotLocale::En => format!(
+                "Registration is open for the upcoming League of Legends Clash tournament!\n\n\
+                **Lock-in:** <t:{reg_unix}:F> (<t:{reg_unix}:R>)\n\
+                **Matches start:** <t:{start_unix}:F> (<t:{start_unix}:R>)"
+            ),
+        }
     }
 
     fn clash_timestamps(event: &ClashPhaseEvent) -> Result<(Timestamp, Timestamp)> {
@@ -152,9 +188,10 @@ impl<'a> DiscordPublisher<'a> {
         guild_id: GuildId,
         voice_channel: ChannelId,
         event: &ClashPhaseEvent,
+        locale: BotLocale,
     ) -> Result<ScheduledEventId> {
         let (start_ts, end_ts) = Self::clash_timestamps(event)?;
-        let description = Self::format_clash_description(event);
+        let description = Self::format_clash_description(event, locale);
         let event_name = truncate_with_ellipsis(&event.cup_title, 100);
         let scheduled = CreateScheduledEvent::new(ScheduledEventType::Voice, event_name, start_ts)
             .end_time(end_ts)
@@ -172,9 +209,10 @@ impl<'a> DiscordPublisher<'a> {
         guild_id: GuildId,
         event_id: ScheduledEventId,
         event: &ClashPhaseEvent,
+        locale: BotLocale,
     ) -> Result<()> {
         let (start_ts, end_ts) = Self::clash_timestamps(event)?;
-        let description = Self::format_clash_description(event);
+        let description = Self::format_clash_description(event, locale);
         let edit = EditScheduledEvent::new()
             .name(truncate_with_ellipsis(&event.cup_title, 100))
             .start_time(start_ts)
@@ -201,19 +239,28 @@ impl<'a> DiscordPublisher<'a> {
         text_channel: ChannelId,
         clash_role: Option<RoleId>,
         event: &ClashPhaseEvent,
+        locale: BotLocale,
     ) -> Result<()> {
-        let description = Self::format_clash_description(event);
+        let description = Self::format_clash_description(event, locale);
         let title = truncate_with_ellipsis(&event.cup_title, 200);
+        let (head, foot) = match locale {
+            BotLocale::Ru => (
+                format!("-# League of Legends • Турнир Clash\n## 🏆 {title}"),
+                "-# Собрать команду по ролям: `/clash_lfg`",
+            ),
+            BotLocale::En => (
+                format!("-# League of Legends • Clash Tournament\n## 🏆 {title}"),
+                "-# Build a 5-stack by roles: `/clash_lfg`",
+            ),
+        };
 
         let card = container(
             0x0AC8B9,
             vec![
-                text_display(format!(
-                    "-# League of Legends • Турнир Clash\n## 🏆 {title}"
-                )),
+                text_display(head),
                 separator(true, 1),
                 text_display(description),
-                text_display("-# Собрать команду по ролям: `/clash_lfg`"),
+                text_display(foot),
             ],
         );
 
@@ -245,10 +292,11 @@ impl<'a> DiscordPublisher<'a> {
         let start_unix = event.start_time.timestamp();
         let mut first_err: Option<BotError> = None;
 
+        let locale = settings.locale;
         if let Some(voice_channel) = settings.clash_voice_channel {
             match state.event_id {
                 None => match self
-                    .create_clash_event(guild_id, voice_channel, event)
+                    .create_clash_event(guild_id, voice_channel, event, locale)
                     .await
                 {
                     Ok(ev_id) => {
@@ -281,7 +329,10 @@ impl<'a> DiscordPublisher<'a> {
                 Some(ev_id)
                     if state.start_time_unix != 0 && state.start_time_unix != start_unix =>
                 {
-                    match self.update_clash_event(guild_id, ev_id, event).await {
+                    match self
+                        .update_clash_event(guild_id, ev_id, event, locale)
+                        .await
+                    {
                         Ok(()) => {
                             info!(
                                 "Обновлено время события Clash {} на сервере {guild_id}",
@@ -312,7 +363,7 @@ impl<'a> DiscordPublisher<'a> {
         if let Some(text_channel) = settings.lol_channel {
             if !state.text_announced {
                 match self
-                    .send_clash_announcement(text_channel, settings.clash_role, event)
+                    .send_clash_announcement(text_channel, settings.clash_role, event, locale)
                     .await
                 {
                     Ok(()) => {
@@ -396,11 +447,11 @@ impl<'a> DiscordPublisher<'a> {
         event: &ClashPhaseEvent,
     ) -> Result<()> {
         if let Some(voice_channel) = settings.clash_voice_channel {
-            self.create_clash_event(guild_id, voice_channel, event)
+            self.create_clash_event(guild_id, voice_channel, event, settings.locale)
                 .await?;
         }
         if let Some(text_channel) = settings.lol_channel {
-            self.send_clash_announcement(text_channel, settings.clash_role, event)
+            self.send_clash_announcement(text_channel, settings.clash_role, event, settings.locale)
                 .await?;
         }
         Ok(())
@@ -417,18 +468,25 @@ impl<'a> DiscordPublisher<'a> {
 
         let start_unix = event.start_time.timestamp();
         let title = truncate_with_ellipsis(&event.cup_title, 200);
-        let card = container(
-            0xFEE75C,
-            vec![
-                text_display(format!(
-                    "-# League of Legends • Напоминание Clash\n## ⏰ Скоро старт: {title}"
-                )),
-                separator(true, 1),
-                text_display(format!(
+        let (head, body) = match settings.locale {
+            BotLocale::Ru => (
+                format!("-# League of Legends • Напоминание Clash\n## ⏰ Скоро старт: {title}"),
+                format!(
                     "Не забудьте подтвердить составы и зайти в лобби!\n\
                     **Начало матчей:** <t:{start_unix}:F> (<t:{start_unix}:R>)"
-                )),
-            ],
+                ),
+            ),
+            BotLocale::En => (
+                format!("-# League of Legends • Clash Reminder\n## ⏰ Starting soon: {title}"),
+                format!(
+                    "Don't forget to lock in your roster and join the lobby!\n\
+                    **Matches start:** <t:{start_unix}:F> (<t:{start_unix}:R>)"
+                ),
+            ),
+        };
+        let card = container(
+            0xFEE75C,
+            vec![text_display(head), separator(true, 1), text_display(body)],
         );
 
         let mut components = Vec::new();
@@ -459,10 +517,14 @@ impl<'a> DiscordPublisher<'a> {
             return Ok(());
         };
 
-        let category_badge = match article.category {
-            NewsCategory::PatchNotes => "📌 Патчноут",
-            NewsCategory::DevBlog => "🛠️ Разработка",
-            NewsCategory::General => "📰 Новости",
+        let locale = settings.locale;
+        let category_badge = match (locale, article.category) {
+            (BotLocale::Ru, NewsCategory::PatchNotes) => "📌 Патчноут",
+            (BotLocale::Ru, NewsCategory::DevBlog) => "🛠️ Разработка",
+            (BotLocale::Ru, NewsCategory::General) => "📰 Новости",
+            (BotLocale::En, NewsCategory::PatchNotes) => "📌 Patch Notes",
+            (BotLocale::En, NewsCategory::DevBlog) => "🛠️ Dev Blog",
+            (BotLocale::En, NewsCategory::General) => "📰 News",
         };
 
         let title = truncate_with_ellipsis(&article.title, 220);
@@ -471,21 +533,33 @@ impl<'a> DiscordPublisher<'a> {
         let has_url = article.url.starts_with("http://") || article.url.starts_with("https://");
 
         let raw_body = if article.description.trim().is_empty() {
-            "Подробности доступны по ссылке ниже.".to_string()
+            match locale {
+                BotLocale::Ru => "Подробности доступны по ссылке ниже.".to_string(),
+                BotLocale::En => "Full details are available via the link below.".to_string(),
+            }
         } else {
             truncate_with_ellipsis(&article.description, 2600)
         };
         let (mut body, was_truncated) = strip_trailing_ellipsis_line(&raw_body);
         if has_more_details {
-            let hint = if article.category == NewsCategory::PatchNotes {
-                "-# Показана часть списка изменений - нажмите «Подробнее»"
-            } else {
-                "-# Показана часть публикации - нажмите «Подробнее»"
+            let hint = match (locale, article.category) {
+                (BotLocale::Ru, NewsCategory::PatchNotes) => {
+                    "-# Показана часть списка изменений - нажмите «Подробнее»"
+                }
+                (BotLocale::Ru, _) => "-# Показана часть публикации - нажмите «Подробнее»",
+                (BotLocale::En, NewsCategory::PatchNotes) => {
+                    "-# Showing part of the changelog - click «Read more»"
+                }
+                (BotLocale::En, _) => "-# Showing part of the post - click «Read more»",
             };
             body.push_str("\n\n");
             body.push_str(hint);
         } else if was_truncated && has_url {
-            body.push_str("\n\n-# Показана часть публикации - полный текст по кнопке ниже");
+            let hint = match locale {
+                BotLocale::Ru => "\n\n-# Показана часть публикации - полный текст по кнопке ниже",
+                BotLocale::En => "\n\n-# Showing part of the post - full text via the button below",
+            };
+            body.push_str(hint);
         }
 
         let mut card_children = Vec::new();
@@ -501,6 +575,15 @@ impl<'a> DiscordPublisher<'a> {
         card_children.push(separator(true, 1));
         card_children.push(text_display(body));
 
+        let read_more_label = match locale {
+            BotLocale::Ru => "📖 Подробнее",
+            BotLocale::En => "📖 Read more",
+        };
+        let open_source_label = match locale {
+            BotLocale::Ru => "Открыть оригинал",
+            BotLocale::En => "Open source",
+        };
+
         let mut buttons = Vec::new();
         if has_more_details {
             let article_id = interactions
@@ -512,12 +595,12 @@ impl<'a> DiscordPublisher<'a> {
                 .await;
             buttons.push(button_action(
                 &format!("{READ_ARTICLE_PREFIX}{article_id}"),
-                "📖 Подробнее",
+                read_more_label,
                 V2ButtonStyle::Secondary,
             ));
         }
         if has_url {
-            buttons.push(button_link(&article.url, "Открыть оригинал"));
+            buttons.push(button_link(&article.url, open_source_label));
         }
         if !buttons.is_empty() {
             card_children.push(separator(true, 1));
@@ -539,7 +622,11 @@ impl<'a> DiscordPublisher<'a> {
             send_v2_channel_message(self.http, channel, components, &allowed_roles).await?;
 
         if settings.auto_threads && article.category.is_major_patch() {
-            let thread_name: String = format!("Обсуждение: {}", article.title)
+            let thread_prefix = match locale {
+                BotLocale::Ru => "Обсуждение",
+                BotLocale::En => "Discussion",
+            };
+            let thread_name: String = format!("{thread_prefix}: {}", article.title)
                 .chars()
                 .take(95)
                 .collect();

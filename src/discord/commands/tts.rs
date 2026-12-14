@@ -1,40 +1,48 @@
 use crate::discord::tts::{
     leave_voice_channel, speak_text_for_user, stop_playback_for_user, TtsVoice,
 };
-use crate::discord::Context;
+use crate::discord::{resolve_ctx_locale, Context};
 use crate::error::BotError;
+use crate::storage::BotLocale;
 
-/// Выбрать голос для озвучки сообщений (TTS)
+/// Choose your personal TTS voice
 #[poise::command(slash_command)]
 pub async fn voice(
     ctx: Context<'_>,
-    #[description = "Выберите голос для озвучки"] preset: TtsVoice,
+    #[description = "Select a TTS voice"] preset: TtsVoice,
 ) -> Result<(), BotError> {
+    let locale = resolve_ctx_locale(ctx).await;
     ctx.data()
         .store
         .set_user_voice(ctx.author().id, preset.edge_id().to_string())
         .await?;
 
-    ctx.send(
-        poise::CreateReply::default()
-            .content(format!(
-                "🗣️ Выбран голос: **{}** (`{}`)",
-                preset.display_name(),
-                preset.edge_id()
-            ))
-            .ephemeral(true),
-    )
-    .await?;
+    let msg = match locale {
+        BotLocale::Ru => format!(
+            "🗣️ Выбран голос: **{}** (`{}`)",
+            preset.display_name(),
+            preset.edge_id()
+        ),
+        BotLocale::En => format!(
+            "🗣️ Selected voice: **{}** (`{}`)",
+            preset.display_name(),
+            preset.edge_id()
+        ),
+    };
+
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
     Ok(())
 }
 
-/// Озвучить текст в вашем текущем голосовом канале
+/// Speak text in your current voice channel
 #[poise::command(slash_command, guild_only)]
 pub async fn say(
     ctx: Context<'_>,
-    #[description = "Текст, который должен произнести бот"] text: String,
+    #[description = "Text for the bot to speak"] text: String,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
+    let locale = resolve_ctx_locale(ctx).await;
 
     match speak_text_for_user(
         ctx.serenity_context(),
@@ -49,8 +57,11 @@ pub async fn say(
     .await
     {
         Ok((_, ch_id)) => {
-            ctx.say(format!("🔊 Добавлено в очередь для <#{ch_id}>."))
-                .await?;
+            let msg = match locale {
+                BotLocale::Ru => format!("🔊 Добавлено в очередь для <#{ch_id}>."),
+                BotLocale::En => format!("🔊 Queued playback in <#{ch_id}>."),
+            };
+            ctx.say(msg).await?;
         }
         Err(e) => {
             ctx.say(format!("❌ {e}")).await?;
@@ -59,24 +70,28 @@ pub async fn say(
     Ok(())
 }
 
-/// Отключить бота от голосового канала
+/// Disconnect the bot from the voice channel
 #[poise::command(slash_command, guild_only)]
 pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
-    let guild_id = ctx.guild_id().expect("Команда только для сервера");
+    let guild_id = ctx.guild_id().expect("Guild-only command");
+    let locale = resolve_ctx_locale(ctx).await;
     let left =
         leave_voice_channel(ctx.serenity_context(), &ctx.data().voice_tracker, guild_id).await?;
 
-    if left {
-        ctx.say("👋 Вышел из голосового канала.").await?;
-    } else {
-        ctx.say("Я сейчас не нахожусь в голосовом канале.").await?;
-    }
+    let msg = match (locale, left) {
+        (BotLocale::Ru, true) => "👋 Вышел из голосового канала.",
+        (BotLocale::Ru, false) => "Я сейчас не нахожусь в голосовом канале.",
+        (BotLocale::En, true) => "👋 Left the voice channel.",
+        (BotLocale::En, false) => "I'm not currently in a voice channel.",
+    };
+    ctx.say(msg).await?;
     Ok(())
 }
 
-/// Остановить текущую озвучку и очистить очередь TTS
+/// Stop current TTS playback and clear the queue
 #[poise::command(slash_command)]
 pub async fn stop(ctx: Context<'_>) -> Result<(), BotError> {
+    let locale = resolve_ctx_locale(ctx).await;
     stop_playback_for_user(
         ctx.serenity_context(),
         &ctx.data().store,
@@ -86,11 +101,11 @@ pub async fn stop(ctx: Context<'_>) -> Result<(), BotError> {
     )
     .await?;
 
-    ctx.send(
-        poise::CreateReply::default()
-            .content("⏹️ Озвучка остановлена, очередь очищена.")
-            .ephemeral(true),
-    )
-    .await?;
+    let msg = match locale {
+        BotLocale::Ru => "⏹️ Озвучка остановлена, очередь очищена.",
+        BotLocale::En => "⏹️ Playback stopped and queue cleared.",
+    };
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
     Ok(())
 }

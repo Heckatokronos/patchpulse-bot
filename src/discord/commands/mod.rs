@@ -9,6 +9,7 @@ use crate::error::BotError;
 pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
     vec![
         setup::setup(),
+        setup::language(),
         news::news(),
         news::clash(),
         news::clash_lfg(),

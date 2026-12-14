@@ -114,8 +114,8 @@ impl PresenceSnapshot {
     pub fn build_pool(&self) -> Vec<String> {
         let mut pool = vec![
             "🎮 LoL • Deadlock • CS2".to_string(),
-            "🔄 Ротация чемпионов • /rotation".to_string(),
-            "⚔️ Сбор на Clash • /clash_lfg".to_string(),
+            "🔄 Free Champions • /rotation".to_string(),
+            "⚔️ Clash LFG • /clash_lfg".to_string(),
         ];
 
         if let Some(p) = &self.lol_patch {
@@ -128,7 +128,7 @@ impl PresenceSnapshot {
             pool.push(p.clone());
         }
         if self.guilds_count > 0 {
-            pool.push(format!("📡 Серверов: {} • /setup", self.guilds_count));
+            pool.push(format!("📡 Servers: {} • /setup", self.guilds_count));
         }
         if let Some(s) = &self.lol_status {
             pool.push(s.clone());

@@ -1,6 +1,7 @@
 use super::RiotClient;
 use crate::error::Result;
 use crate::models::ChampionRotation;
+use crate::storage::BotLocale;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -28,40 +29,70 @@ struct DdragonChampionInfo {
 
 impl RiotClient {
     pub async fn fetch_champion_rotation(&self) -> Result<ChampionRotation> {
+        self.fetch_champion_rotation_for_locale(self.default_locale())
+            .await
+    }
+
+    pub async fn fetch_champion_rotation_for_locale(
+        &self,
+        locale: BotLocale,
+    ) -> Result<ChampionRotation> {
+        let mut by_locale = self.fetch_champion_rotation_for_locales(&[locale]).await?;
+        Ok(by_locale.remove(&locale).unwrap_or(ChampionRotation {
+            free_champions: Vec::new(),
+            new_player_champions: Vec::new(),
+            max_new_player_level: None,
+        }))
+    }
+
+    /// Делает один запрос к Riot API и маппит имена чемпионов из Data Dragon для каждой локали.
+    pub async fn fetch_champion_rotation_for_locales(
+        &self,
+        locales: &[BotLocale],
+    ) -> Result<HashMap<BotLocale, ChampionRotation>> {
         let url = format!(
             "https://{}.api.riotgames.com/lol/platform/v3/champion-rotations",
             self.platform
         );
         let resp: RotationResponse = self.get_json(&url).await?;
-        let names = self.load_champion_names().await;
+        let mut out = HashMap::with_capacity(locales.len());
 
-        let resolve = |ids: &[i32]| -> Vec<String> {
-            let mut list: Vec<String> = ids
-                .iter()
-                .map(|id| {
-                    names
-                        .get(id)
-                        .cloned()
-                        .unwrap_or_else(|| format!("Champion #{id}"))
-                })
-                .collect();
-            list.sort();
-            list
-        };
+        for &locale in locales {
+            let names = self.load_champion_names(locale).await;
+            let resolve = |ids: &[i32]| -> Vec<String> {
+                let mut list: Vec<String> = ids
+                    .iter()
+                    .map(|id| {
+                        names
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Champion #{id}"))
+                    })
+                    .collect();
+                list.sort();
+                list
+            };
 
-        Ok(ChampionRotation {
-            free_champions: resolve(&resp.free_champion_ids),
-            new_player_champions: resolve(&resp.free_champion_ids_for_new_players),
-            max_new_player_level: resp.max_new_player_level,
-        })
+            out.insert(
+                locale,
+                ChampionRotation {
+                    free_champions: resolve(&resp.free_champion_ids),
+                    new_player_champions: resolve(&resp.free_champion_ids_for_new_players),
+                    max_new_player_level: resp.max_new_player_level,
+                },
+            );
+        }
+
+        Ok(out)
     }
 
-    async fn load_champion_names(&self) -> HashMap<i32, String> {
+    async fn load_champion_names(&self, bot_locale: BotLocale) -> HashMap<i32, String> {
         const CHAMPION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+        let ddragon = bot_locale.ddragon_locale();
 
         let stale_fallback = {
             let guard = self.champion_names.read().await;
-            if let Some((fetched_at, map)) = guard.as_ref() {
+            if let Some((fetched_at, map)) = guard.get(ddragon) {
                 if !map.is_empty() && fetched_at.elapsed() < CHAMPION_CACHE_TTL {
                     return map.clone();
                 }
@@ -87,9 +118,9 @@ impl RiotClient {
             return stale_fallback.unwrap_or_default();
         };
 
-        let locale = self.ddragon_locale();
-        let ddragon_url =
-            format!("https://ddragon.leagueoflegends.com/cdn/{latest}/data/{locale}/champion.json");
+        let ddragon_url = format!(
+            "https://ddragon.leagueoflegends.com/cdn/{latest}/data/{ddragon}/champion.json"
+        );
         let Ok(champ_raw) = self.get_text_with_retry(&ddragon_url, false).await else {
             return stale_fallback.unwrap_or_default();
         };
@@ -106,7 +137,10 @@ impl RiotClient {
         }
 
         if !map.is_empty() {
-            *self.champion_names.write().await = Some((std::time::Instant::now(), map.clone()));
+            self.champion_names
+                .write()
+                .await
+                .insert(ddragon, (std::time::Instant::now(), map.clone()));
             map
         } else {
             stale_fallback.unwrap_or_default()

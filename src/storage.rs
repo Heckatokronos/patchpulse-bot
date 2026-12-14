@@ -69,6 +69,62 @@ impl<T: Eq + Hash + Clone> BoundedHistory<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BotLocale {
+    #[default]
+    En,
+    Ru,
+}
+
+impl BotLocale {
+    pub const ALL: [Self; 2] = [Self::En, Self::Ru];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Ru => "ru",
+        }
+    }
+
+    pub fn riot_news_locale(self) -> &'static str {
+        match self {
+            Self::En => "en-us",
+            Self::Ru => "ru-ru",
+        }
+    }
+
+    pub fn ddragon_locale(self) -> &'static str {
+        match self {
+            Self::En => "en_US",
+            Self::Ru => "ru_RU",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Ru => "Русский",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "ru" || lower.starts_with("ru-") || lower.starts_with("ru_") {
+            Self::Ru
+        } else {
+            Self::En
+        }
+    }
+
+    pub fn from_discord_locale(raw: Option<&str>) -> Self {
+        match raw {
+            Some(loc) if loc.trim().to_ascii_lowercase().starts_with("ru") => Self::Ru,
+            _ => Self::En,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LolNewsFilter {
     #[default]
@@ -99,10 +155,14 @@ pub struct PersistedLfgCard {
     pub slots: HashMap<String, UserId>,
     #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
+    pub locale: BotLocale,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuildSettings {
+    #[serde(default)]
+    pub locale: BotLocale,
     pub lol_channel: Option<ChannelId>,
     pub clash_voice_channel: Option<ChannelId>,
     pub deadlock_channel: Option<ChannelId>,
@@ -343,6 +403,16 @@ impl StateStore {
 
     pub async fn guild_settings(&self, guild_id: GuildId) -> Option<GuildSettings> {
         self.inner.read().await.guilds.get(&guild_id).cloned()
+    }
+
+    pub async fn guild_locale(&self, guild_id: GuildId) -> BotLocale {
+        self.inner
+            .read()
+            .await
+            .guilds
+            .get(&guild_id)
+            .map(|g| g.locale)
+            .unwrap_or_default()
     }
 
     pub async fn all_guild_settings(&self) -> HashMap<GuildId, GuildSettings> {

@@ -1,15 +1,16 @@
 use crate::discord::components_v2::{container, reply_v2_deferred, separator, text_display};
 use crate::discord::interactions::{build_lfg_v2_components, LfgCardState};
 use crate::discord::publisher::DiscordPublisher;
-use crate::discord::Context;
+use crate::discord::{resolve_ctx_locale, Context};
 use crate::error::BotError;
 use crate::models::Game;
 use crate::providers::text::truncate_with_ellipsis;
+use crate::storage::BotLocale;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum NewsTarget {
-    #[name = "Все игры (LoL + Deadlock + CS2)"]
+    #[name = "All games (LoL + Deadlock + CS2)"]
     All,
     #[name = "League of Legends"]
     Lol,
@@ -37,21 +38,27 @@ fn url_matches_target(url: &str, target: NewsTarget) -> bool {
     }
 }
 
-/// Принудительно проверить или перевыгрузить последние новости
+/// Manually check or repost the latest game updates
 #[poise::command(slash_command, guild_only, required_permissions = "ADMINISTRATOR")]
 pub async fn news(
     ctx: Context<'_>,
-    #[description = "Какие новости проверить (по умолчанию: все)"] game: Option<NewsTarget>,
-    #[description = "Очистить кэш просмотренных новостей для выбранной игры (по умолчанию: нет)"]
+    #[description = "Which game feed to check (default: all)"] game: Option<NewsTarget>,
+    #[description = "Clear seen-news cache for the selected game (default: false)"]
     reset_cache: Option<bool>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
-    let guild_id = ctx.guild_id().expect("Команда только для сервера");
+    let guild_id = ctx.guild_id().expect("Guild-only command");
     let Some(settings) = ctx.data().store.guild_settings(guild_id).await else {
-        ctx.say("Сначала привяжите каналы через `/setup`.").await?;
+        let locale = BotLocale::from_discord_locale(ctx.locale());
+        let msg = match locale {
+            BotLocale::Ru => "Сначала привяжите каналы через `/setup`.",
+            BotLocale::En => "Please configure channels first using `/setup`.",
+        };
+        ctx.say(msg).await?;
         return Ok(());
     };
+    let locale = settings.locale;
 
     let target = game.unwrap_or(NewsTarget::All);
     let reset = reset_cache.unwrap_or(false);
@@ -95,7 +102,11 @@ pub async fn news(
     let mut cs2_sent = 0usize;
 
     if matches!(target, NewsTarget::All | NewsTarget::Lol) && settings.lol_channel.is_some() {
-        let articles = ctx.data().riot.fetch_latest_news(limit).await?;
+        let articles = ctx
+            .data()
+            .riot
+            .fetch_latest_news_for_locale(locale, limit)
+            .await?;
         lol_sent = publisher
             .deliver_news_for_guild(
                 store,
@@ -138,41 +149,66 @@ pub async fn news(
             .await?;
     }
 
-    let cache_note = if reset {
-        match target {
-            NewsTarget::All => " (кэш этого сервера очищен)",
-            NewsTarget::Lol => " (кэш LoL очищен)",
-            NewsTarget::Deadlock => " (кэш Deadlock очищен)",
-            NewsTarget::Cs2 => " (кэш CS2 очищен)",
+    let msg = match locale {
+        BotLocale::Ru => {
+            let cache_note = if reset {
+                match target {
+                    NewsTarget::All => " (кэш этого сервера очищен)",
+                    NewsTarget::Lol => " (кэш LoL очищен)",
+                    NewsTarget::Deadlock => " (кэш Deadlock очищен)",
+                    NewsTarget::Cs2 => " (кэш CS2 очищен)",
+                }
+            } else {
+                ""
+            };
+            format!(
+                "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** LoL, **{deadlock_sent}** Deadlock и **{cs2_sent}** CS2."
+            )
         }
-    } else {
-        ""
+        BotLocale::En => {
+            let cache_note = if reset {
+                match target {
+                    NewsTarget::All => " (server cache cleared)",
+                    NewsTarget::Lol => " (LoL cache cleared)",
+                    NewsTarget::Deadlock => " (Deadlock cache cleared)",
+                    NewsTarget::Cs2 => " (CS2 cache cleared)",
+                }
+            } else {
+                ""
+            };
+            format!(
+                "✅ Check complete{cache_note}: posted **{lol_sent}** LoL, **{deadlock_sent}** Deadlock, and **{cs2_sent}** CS2."
+            )
+        }
     };
-    ctx.say(format!(
-        "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** LoL, **{deadlock_sent}** Deadlock и **{cs2_sent}** CS2."
-    ))
-    .await?;
+    ctx.say(msg).await?;
 
     Ok(())
 }
 
-/// Создать интерактивную карточку сбора команды на Clash по ролям
+/// Create an interactive 5-role Clash LFG signup card
 #[poise::command(slash_command, guild_only)]
 pub async fn clash_lfg(
     ctx: Context<'_>,
-    #[description = "Название турнира или день (необязательно)"] title: Option<String>,
+    #[description = "Tournament name or day (optional)"] title: Option<String>,
 ) -> Result<(), BotError> {
     ctx.defer().await?;
+    let locale = resolve_ctx_locale(ctx).await;
+
+    let default_cup = match locale {
+        BotLocale::Ru => "Ближайший турнир Clash",
+        BotLocale::En => "Upcoming Clash Tournament",
+    };
 
     let cup_name = match title {
         Some(t) if !t.trim().is_empty() => t,
         _ => match ctx.data().riot.fetch_upcoming_clash().await {
             Ok(events) if !events.is_empty() => events[0].cup_title.clone(),
-            _ => "Ближайший турнир Clash".to_string(),
+            _ => default_cup.to_string(),
         },
     };
 
-    let components = build_lfg_v2_components(&cup_name, &HashMap::new());
+    let components = build_lfg_v2_components(&cup_name, &HashMap::new(), locale);
     if let Some(msg) = reply_v2_deferred(ctx, components, false).await? {
         ctx.data()
             .interactions
@@ -182,6 +218,7 @@ pub async fn clash_lfg(
                 LfgCardState {
                     title: cup_name,
                     slots: HashMap::new(),
+                    locale,
                 },
             )
             .await;
@@ -190,36 +227,57 @@ pub async fn clash_lfg(
     Ok(())
 }
 
-/// Показать текущую бесплатную ротацию чемпионов LoL
+/// Show the current free League of Legends champion rotation
 #[poise::command(slash_command)]
 pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
     ctx.defer().await?;
-    let rot = ctx.data().riot.fetch_champion_rotation().await?;
+    let locale = resolve_ctx_locale(ctx).await;
+    let rot = ctx
+        .data()
+        .riot
+        .fetch_champion_rotation_for_locale(locale)
+        .await?;
 
+    let no_data = match locale {
+        BotLocale::Ru => "*нет данных*",
+        BotLocale::En => "*no data*",
+    };
     let main_list = if rot.free_champions.is_empty() {
-        "*нет данных*".to_string()
+        no_data.to_string()
     } else {
         truncate_with_ellipsis(&rot.free_champions.join(", "), 1500)
     };
     let new_player_list = if rot.new_player_champions.is_empty() {
-        "*нет данных*".to_string()
+        no_data.to_string()
     } else {
         truncate_with_ellipsis(&rot.new_player_champions.join(", "), 1500)
     };
-    let new_player_title = match rot.max_new_player_level {
-        Some(lvl) if lvl > 0 => format!("**Для новичков (до {lvl} уровня):**"),
-        _ => format!("**Для новичков ({}):**", rot.new_player_champions.len()),
+
+    let (header, main_title, new_player_title) = match locale {
+        BotLocale::Ru => (
+            "-# League of Legends • Data Dragon\n## 🔄 Бесплатная ротация чемпионов",
+            format!("**Основной пул ({}):**", rot.free_champions.len()),
+            match rot.max_new_player_level {
+                Some(lvl) if lvl > 0 => format!("**Для новичков (до {lvl} уровня):**"),
+                _ => format!("**Для новичков ({}):**", rot.new_player_champions.len()),
+            },
+        ),
+        BotLocale::En => (
+            "-# League of Legends • Data Dragon\n## 🔄 Free Champion Rotation",
+            format!("**Main pool ({}):**", rot.free_champions.len()),
+            match rot.max_new_player_level {
+                Some(lvl) if lvl > 0 => format!("**New players (up to level {lvl}):**"),
+                _ => format!("**New players ({}):**", rot.new_player_champions.len()),
+            },
+        ),
     };
 
     let components = vec![container(
         0xC89B3C,
         vec![
-            text_display("-# League of Legends • Data Dragon\n## 🔄 Бесплатная ротация чемпионов"),
+            text_display(header),
             separator(true, 1),
-            text_display(format!(
-                "**Основной пул ({}):**\n{main_list}",
-                rot.free_champions.len()
-            )),
+            text_display(format!("{main_title}\n{main_list}")),
             separator(true, 1),
             text_display(format!("{new_player_title}\n{new_player_list}")),
         ],
@@ -229,27 +287,42 @@ pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Показать ближайшие турниры Clash
+/// Show upcoming League of Legends Clash tournaments
 #[poise::command(slash_command)]
 pub async fn clash(ctx: Context<'_>) -> Result<(), BotError> {
     ctx.defer().await?;
+    let locale = resolve_ctx_locale(ctx).await;
     let events = ctx.data().riot.fetch_upcoming_clash().await?;
 
     let components = if events.is_empty() {
+        let (head, empty_text) = match locale {
+            BotLocale::Ru => (
+                "-# League of Legends • Турнир Clash\n### 🏆 Расписание Clash",
+                "Сейчас в расписании нет предстоящих турниров Clash.",
+            ),
+            BotLocale::En => (
+                "-# League of Legends • Clash Tournament\n### 🏆 Clash Schedule",
+                "There are no upcoming Clash tournaments on the schedule right now.",
+            ),
+        };
         vec![container(
             0x0AC8B9,
             vec![
-                text_display("-# League of Legends • Турнир Clash\n### 🏆 Расписание Clash"),
+                text_display(head),
                 separator(true, 1),
-                text_display("Сейчас в расписании нет предстоящих турниров Clash."),
+                text_display(empty_text),
             ],
         )]
     } else {
+        let start_word = match locale {
+            BotLocale::Ru => "старт",
+            BotLocale::En => "starts",
+        };
         let lines: Vec<String> = events
             .iter()
             .map(|e| {
                 format!(
-                    "• **{}** - старт <t:{}:F> (<t:{}:R>)",
+                    "• **{}** - {start_word} <t:{}:F> (<t:{}:R>)",
                     truncate_with_ellipsis(&e.cup_title, 120),
                     e.start_time.timestamp(),
                     e.start_time.timestamp()
@@ -257,13 +330,24 @@ pub async fn clash(ctx: Context<'_>) -> Result<(), BotError> {
             })
             .collect();
 
+        let (head, foot) = match locale {
+            BotLocale::Ru => (
+                "-# League of Legends • Турнир Clash\n### 🏆 Ближайшие турниры Clash",
+                "-# Собрать команду по ролям: `/clash_lfg`",
+            ),
+            BotLocale::En => (
+                "-# League of Legends • Clash Tournament\n### 🏆 Upcoming Clash Tournaments",
+                "-# Build a 5-stack by roles: `/clash_lfg`",
+            ),
+        };
+
         vec![container(
             0x0AC8B9,
             vec![
-                text_display("-# League of Legends • Турнир Clash\n### 🏆 Ближайшие турниры Clash"),
+                text_display(head),
                 separator(true, 1),
                 text_display(truncate_with_ellipsis(&lines.join("\n"), 3000)),
-                text_display("-# Собрать команду по ролям: `/clash_lfg`"),
+                text_display(foot),
             ],
         )]
     };

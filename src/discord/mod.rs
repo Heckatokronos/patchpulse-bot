@@ -10,7 +10,7 @@ use crate::models::BotMetrics;
 use crate::providers::cs2::Cs2Client;
 use crate::providers::deadlock::DeadlockClient;
 use crate::providers::riot::RiotClient;
-use crate::storage::StateStore;
+use crate::storage::{BotLocale, StateStore};
 use interactions::InteractionStore;
 use publisher::NewsDeliveryGate;
 use serenity::all::{
@@ -37,6 +37,15 @@ pub struct AppState {
 }
 
 pub type Context<'a> = poise::Context<'a, AppState, BotError>;
+
+/// Определяет локаль ответа: на сервере - из настроек сервера (по умолчанию En),
+/// в личных сообщениях - по локали Discord-клиента пользователя.
+pub async fn resolve_ctx_locale(ctx: Context<'_>) -> BotLocale {
+    match ctx.guild_id() {
+        Some(gid) => ctx.data().store.guild_locale(gid).await,
+        None => BotLocale::from_discord_locale(ctx.locale()),
+    }
+}
 
 pub struct ComponentHandler {
     pub cfg: Arc<Config>,
@@ -209,21 +218,33 @@ async fn on_framework_error(err: poise::FrameworkError<'_, AppState, BotError>) 
             ctx,
             ..
         } => {
-            let text = match missing_permissions {
-                Some(perms) => format!("❌ Недостаточно прав для этой команды: `{perms}`."),
-                None => "❌ У тебя недостаточно прав для выполнения этой команды.".to_string(),
+            let locale = resolve_ctx_locale(ctx).await;
+            let text = match (locale, missing_permissions) {
+                (BotLocale::Ru, Some(perms)) => {
+                    format!("❌ Недостаточно прав для этой команды: `{perms}`.")
+                }
+                (BotLocale::Ru, None) => {
+                    "❌ У тебя недостаточно прав для выполнения этой команды.".to_string()
+                }
+                (BotLocale::En, Some(perms)) => {
+                    format!("❌ Missing required permissions for this command: `{perms}`.")
+                }
+                (BotLocale::En, None) => {
+                    "❌ You don't have permission to run this command.".to_string()
+                }
             };
             let _ = ctx
                 .send(poise::CreateReply::default().content(text).ephemeral(true))
                 .await;
         }
         poise::FrameworkError::GuildOnly { ctx, .. } => {
+            let locale = BotLocale::from_discord_locale(ctx.locale());
+            let msg = match locale {
+                BotLocale::Ru => "❌ Эта команда доступна только на сервере.",
+                BotLocale::En => "❌ This command can only be used in a server.",
+            };
             let _ = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .content("❌ Эта команда доступна только на сервере.")
-                        .ephemeral(true),
-                )
+                .send(poise::CreateReply::default().content(msg).ephemeral(true))
                 .await;
         }
         other => {

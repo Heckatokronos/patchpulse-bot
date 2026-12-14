@@ -8,7 +8,7 @@ use crate::providers::cs2::Cs2Client;
 use crate::providers::deadlock::DeadlockClient;
 use crate::providers::riot::news::extract_lol_patch_number;
 use crate::providers::riot::RiotClient;
-use crate::storage::{GuildSettings, StateStore};
+use crate::storage::{BotLocale, GuildSettings, StateStore};
 use chrono::{Duration, Utc};
 use serenity::all::{GuildId, Http};
 use std::collections::HashMap;
@@ -135,29 +135,39 @@ async fn poll_lol(
     let mut had_errors = false;
     let mut any_riot_unauthorized = false;
 
-    match riot.fetch_status().await {
-        Ok(alerts) => {
+    match riot.fetch_status_for_locales(&BotLocale::ALL).await {
+        Ok(alerts_by_locale) => {
             metrics.set_riot_status_auth(false);
-            public_snapshot.set_status(&alerts);
-            let status_line = if alerts.is_empty() {
-                "✅ LoL: серверы в норме".to_string()
+            for (&loc, alerts) in &alerts_by_locale {
+                public_snapshot.set_status_for_locale(loc, alerts);
+            }
+            let en_alerts = alerts_by_locale
+                .get(&BotLocale::En)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let status_line = if en_alerts.is_empty() {
+                "✅ LoL: Servers operational".to_string()
             } else {
-                format!("⚠️ LoL: активных инцидентов ({})", alerts.len())
+                format!("⚠️ LoL: Active notices ({})", en_alerts.len())
             };
             metrics.update_presence(|p| p.lol_status = Some(status_line));
 
-            for alert in alerts {
-                for &guild_id in guilds.keys() {
-                    let Some(settings) = store.guild_settings(guild_id).await else {
-                        continue;
-                    };
-                    let Some(ch) = settings.lol_channel else {
-                        continue;
-                    };
+            for &guild_id in guilds.keys() {
+                let Some(settings) = store.guild_settings(guild_id).await else {
+                    continue;
+                };
+                let Some(ch) = settings.lol_channel else {
+                    continue;
+                };
+                let locale = settings.locale;
+                let Some(alerts) = alerts_by_locale.get(&locale) else {
+                    continue;
+                };
+                for alert in alerts {
                     if store.is_incident_seen(guild_id, &alert.unique_key).await {
                         continue;
                     }
-                    if let Err(e) = publisher.publish_status(ch, &alert).await {
+                    if let Err(e) = publisher.publish_status(ch, alert, locale).await {
                         error!("Ошибка публикации статуса LoL для {guild_id}: {e}");
                     } else if let Err(e) = store
                         .mark_incident_seen(guild_id, alert.unique_key.clone())
@@ -200,18 +210,18 @@ async fn poll_lol(
                     let diff = entry.event.start_time - now;
                     if diff.num_days() > 0 {
                         format!(
-                            "🏆 Clash через {}д {}ч",
+                            "🏆 Clash in {}d {}h",
                             diff.num_days(),
                             diff.num_hours() % 24
                         )
                     } else if diff.num_hours() > 0 {
                         format!(
-                            "🏆 Clash через {}ч {}м",
+                            "🏆 Clash in {}h {}m",
                             diff.num_hours(),
                             diff.num_minutes() % 60
                         )
                     } else {
-                        format!("⚔️ Clash через {} мин!", diff.num_minutes().max(1))
+                        format!("⚔️ Clash in {}m!", diff.num_minutes().max(1))
                     }
                 });
             });
@@ -277,13 +287,15 @@ async fn poll_lol(
     if any_riot_unauthorized && !metrics.riot_alert_sent.load(Ordering::Relaxed) {
         let mut delivered = false;
         for &guild_id in guilds.keys() {
-            if let Some(ch) = store
-                .guild_settings(guild_id)
-                .await
-                .and_then(|s| s.lol_channel)
-            {
-                if publisher.publish_riot_key_alert(ch).await.is_ok() {
-                    delivered = true;
+            if let Some(settings) = store.guild_settings(guild_id).await {
+                if let Some(ch) = settings.lol_channel {
+                    if publisher
+                        .publish_riot_key_alert(ch, settings.locale)
+                        .await
+                        .is_ok()
+                    {
+                        delivered = true;
+                    }
                 }
             }
         }
@@ -293,44 +305,59 @@ async fn poll_lol(
     }
 
     let mut found_official_patch = false;
-    match riot.fetch_latest_news(cfg.news_fetch_limit).await {
-        Ok(articles) => {
-            public_snapshot.set_news(Game::LeagueOfLegends, &articles);
-            if let Some(first) = articles.first() {
-                let hint = truncate_status("📘 LoL: ", &first.title);
-                metrics.update_presence(|p| p.lol_latest = Some(hint));
-            }
-
-            if let Some(patch_ver) = articles
-                .iter()
-                .filter(|a| a.category == NewsCategory::PatchNotes)
-                .find_map(|a| extract_lol_patch_number(&a.title, &a.url))
-            {
-                found_official_patch = true;
-                metrics.update_presence(|p| {
-                    p.lol_patch = Some(format!("📌 LoL: Патч {patch_ver}"));
-                });
-            }
-
-            for &guild_id in guilds.keys() {
-                if let Err(e) = publisher
-                    .deliver_news_for_guild(
-                        store,
-                        interactions,
-                        delivery_gate,
-                        guild_id,
-                        &articles,
-                        false,
-                    )
-                    .await
-                {
-                    error!("Ошибка публикации новости LoL для {guild_id}: {e}");
+    let mut news_by_locale = HashMap::new();
+    for locale in BotLocale::ALL {
+        match riot
+            .fetch_latest_news_for_locale(locale, cfg.news_fetch_limit)
+            .await
+        {
+            Ok(articles) => {
+                public_snapshot.set_lol_news_for_locale(locale, &articles);
+                if locale == BotLocale::En {
+                    if let Some(first) = articles.first() {
+                        let hint = truncate_status("📘 LoL: ", &first.title);
+                        metrics.update_presence(|p| p.lol_latest = Some(hint));
+                    }
+                    if let Some(patch_ver) = articles
+                        .iter()
+                        .filter(|a| a.category == NewsCategory::PatchNotes)
+                        .find_map(|a| extract_lol_patch_number(&a.title, &a.url))
+                    {
+                        found_official_patch = true;
+                        metrics.update_presence(|p| {
+                            p.lol_patch = Some(format!("📌 LoL: Patch {patch_ver}"));
+                        });
+                    }
                 }
+                news_by_locale.insert(locale, articles);
+            }
+            Err(e) => {
+                had_errors = true;
+                warn!(
+                    "Не удалось спарсить новости LoL ({}): {e}",
+                    locale.riot_news_locale()
+                );
             }
         }
-        Err(e) => {
-            had_errors = true;
-            warn!("Не удалось спарсить новости LoL: {e}");
+    }
+
+    for &guild_id in guilds.keys() {
+        let locale = store.guild_locale(guild_id).await;
+        let Some(articles) = news_by_locale.get(&locale) else {
+            continue;
+        };
+        if let Err(e) = publisher
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                articles,
+                false,
+            )
+            .await
+        {
+            error!("Ошибка публикации новости LoL для {guild_id}: {e}");
         }
     }
 
@@ -349,8 +376,13 @@ async fn poll_lol(
     }
 
     if !any_riot_unauthorized && public_snapshot.rotation_is_stale(1800) {
-        if let Ok(rotation) = riot.fetch_champion_rotation().await {
-            public_snapshot.set_rotation(&rotation);
+        if let Ok(rotations) = riot
+            .fetch_champion_rotation_for_locales(&BotLocale::ALL)
+            .await
+        {
+            for (loc, rot) in rotations {
+                public_snapshot.set_rotation_for_locale(loc, &rot);
+            }
         }
     }
 
@@ -429,7 +461,7 @@ async fn poll_cs2(
 ) -> bool {
     if let Ok(ver) = cs2.fetch_live_version().await {
         metrics.update_presence(|p| {
-            p.cs2_patch = Some(format!("📌 CS2: билд {ver}"));
+            p.cs2_patch = Some(format!("📌 CS2: build {ver}"));
         });
     }
 

@@ -8,7 +8,7 @@ use crate::error::Result;
 use crate::models::BotMetrics;
 use crate::providers::riot::RiotClient;
 use crate::providers::text::{strip_trailing_ellipsis_line, truncate_with_ellipsis};
-use crate::storage::{PersistedLfgCard, StateStore};
+use crate::storage::{BotLocale, PersistedLfgCard, StateStore};
 use chrono::Utc;
 use serde_json::Value;
 use serenity::all::{
@@ -42,6 +42,7 @@ pub struct CachedArticle {
 pub struct LfgCardState {
     pub title: String,
     pub slots: HashMap<ClashRole, UserId>,
+    pub locale: BotLocale,
 }
 
 #[derive(Default)]
@@ -131,6 +132,7 @@ impl InteractionStore {
             LfgCardState {
                 title,
                 slots: HashMap::new(),
+                locale: BotLocale::En,
             },
         )
         .await;
@@ -154,6 +156,7 @@ impl InteractionStore {
         let card = LfgCardState {
             title: persisted.title,
             slots,
+            locale: persisted.locale,
         };
         self.set_lfg_card(message_id, card.clone()).await;
         Some(card)
@@ -173,6 +176,7 @@ impl InteractionStore {
                 .map(|(role, &uid)| (role.code().to_string(), uid))
                 .collect(),
             updated_at: Utc::now().timestamp(),
+            locale: card.locale,
         };
         self.set_lfg_card(message_id, card).await;
         if let Err(e) = state_store.upsert_lfg_card(message_id, persisted).await {
@@ -284,28 +288,53 @@ impl ClashRole {
 }
 
 /// Интерактивная карточка сбора команды Clash на Components V2 (по Section на каждую роль).
-pub fn build_lfg_v2_components(title: &str, slots: &HashMap<ClashRole, UserId>) -> Vec<Value> {
+pub fn build_lfg_v2_components(
+    title: &str,
+    slots: &HashMap<ClashRole, UserId>,
+    locale: BotLocale,
+) -> Vec<Value> {
     let filled = slots.len();
     let accent = if filled == 5 { 0x57F287 } else { 0x0AC8B9 };
     let safe_title = truncate_with_ellipsis(title, 180);
 
-    let subtitle = if filled == 5 {
-        "✅ **Состав укомплектован (5/5)! Удачи в сетке!**"
-    } else {
-        "Нажмите **Занять** справа от роли, чтобы войти в состав (повторное нажатие освободит слот)."
+    let (filled_label, subtitle, open_text, release_btn, claim_btn, leave_btn) = match locale {
+        BotLocale::Ru => (
+            "Собрано",
+            if filled == 5 {
+                "✅ **Состав укомплектован (5/5)! Удачи в сетке!**"
+            } else {
+                "Нажмите **Занять** справа от роли, чтобы войти в состав (повторное нажатие освободит слот)."
+            },
+            "*свободно*",
+            "Освободить",
+            "Занять",
+            "Покинуть состав",
+        ),
+        BotLocale::En => (
+            "Filled",
+            if filled == 5 {
+                "✅ **Roster complete (5/5)! Good luck in the bracket!**"
+            } else {
+                "Click **Claim** next to a role to join the roster (click again to leave your slot)."
+            },
+            "*open*",
+            "Leave slot",
+            "Claim",
+            "Leave roster",
+        ),
     };
 
     let mut children = vec![
         text_display(format!(
-            "-# PatchPulse LFG • Собрано {filled}/5\n## ⚔️ {safe_title}\n{subtitle}"
+            "-# PatchPulse LFG • {filled_label} {filled}/5\n## ⚔️ {safe_title}\n{subtitle}"
         )),
         separator(true, 1),
     ];
 
     for role in ClashRole::ALL {
         let (occupant, btn_label, btn_style) = match slots.get(&role) {
-            Some(uid) => (format!("<@{uid}>"), "Освободить", V2ButtonStyle::Success),
-            None => ("*свободно*".to_string(), "Занять", V2ButtonStyle::Secondary),
+            Some(uid) => (format!("<@{uid}>"), release_btn, V2ButtonStyle::Success),
+            None => (open_text.to_string(), claim_btn, V2ButtonStyle::Secondary),
         };
         children.push(section(
             vec![text_display(format!("**{}** · {occupant}", role.label()))],
@@ -320,7 +349,7 @@ pub fn build_lfg_v2_components(title: &str, slots: &HashMap<ClashRole, UserId>) 
     children.push(separator(true, 1));
     children.push(action_row(vec![button_action(
         &format!("{LFG_PREFIX}{LFG_ACTION_LEAVE}"),
-        "Покинуть состав",
+        leave_btn,
         V2ButtonStyle::Danger,
     )]));
 
@@ -420,33 +449,43 @@ pub async fn handle_component_interaction(
     metrics: &BotMetrics,
 ) -> Result<()> {
     let custom_id = interaction.data.custom_id.as_str();
+    let locale = match interaction.guild_id {
+        Some(gid) => state_store.guild_locale(gid).await,
+        None => BotLocale::from_discord_locale(Some(interaction.locale.as_str())),
+    };
 
     if custom_id == REFRESH_STATUS_ID {
         // Сначала подтверждаем взаимодействие (type 6), чтобы не упереться в 3-секундный лимит Discord
         defer_v2_update(&ctx.http, interaction).await?;
-        let components = match riot.fetch_status().await {
-            Ok(alerts) => build_status_v2_components(&alerts, &riot.platform),
-            Err(e) => vec![container(
-                0xED4245,
-                vec![
-                    text_display("### ❌ Не удалось обновить статус LoL"),
-                    separator(true, 1),
-                    text_display(format!("{e}")),
-                    separator(true, 1),
-                    action_row(vec![button_action(
-                        REFRESH_STATUS_ID,
-                        "🔄 Повторить",
-                        V2ButtonStyle::Secondary,
-                    )]),
-                ],
-            )],
+        let components = match riot.fetch_status_for_locale(locale).await {
+            Ok(alerts) => build_status_v2_components(&alerts, &riot.platform, locale),
+            Err(e) => {
+                let (err_head, retry_btn) = match locale {
+                    BotLocale::Ru => ("### ❌ Не удалось обновить статус LoL", "🔄 Повторить"),
+                    BotLocale::En => ("### ❌ Failed to refresh LoL status", "🔄 Retry"),
+                };
+                vec![container(
+                    0xED4245,
+                    vec![
+                        text_display(err_head),
+                        separator(true, 1),
+                        text_display(format!("{e}")),
+                        separator(true, 1),
+                        action_row(vec![button_action(
+                            REFRESH_STATUS_ID,
+                            retry_btn,
+                            V2ButtonStyle::Secondary,
+                        )]),
+                    ],
+                )]
+            }
         };
         edit_v2_interaction_response(&ctx.http, interaction, components).await?;
         return Ok(());
     }
 
     if custom_id == REFRESH_HEALTH_ID {
-        let components = build_health_v2_components(metrics, state_store, riot).await;
+        let components = build_health_v2_components(metrics, state_store, riot, locale).await;
         respond_v2_update(&ctx.http, interaction, components).await?;
         return Ok(());
     }
@@ -462,8 +501,18 @@ pub async fn handle_component_interaction(
                 let raw_body = truncate_with_ellipsis(&article.full_text, 3400);
                 let (mut body, was_truncated) = strip_trailing_ellipsis_line(&raw_body);
                 if was_truncated && has_valid_url {
-                    body.push_str("\n\n-# Полная версия доступна по кнопке «Открыть оригинал»");
+                    let hint = match locale {
+                        BotLocale::Ru => {
+                            "\n\n-# Полная версия доступна по кнопке «Открыть оригинал»"
+                        }
+                        BotLocale::En => "\n\n-# Full text available via «Open source» below",
+                    };
+                    body.push_str(hint);
                 }
+                let open_label = match locale {
+                    BotLocale::Ru => "Открыть оригинал",
+                    BotLocale::En => "Open source",
+                };
                 let mut inner = vec![
                     text_display(format!("### 📖 {title}")),
                     separator(true, 1),
@@ -472,17 +521,18 @@ pub async fn handle_component_interaction(
                 if let Some(url) = article.url {
                     if url.starts_with("http://") || url.starts_with("https://") {
                         inner.push(separator(true, 1));
-                        inner.push(action_row(vec![button_link(&url, "Открыть оригинал")]));
+                        inner.push(action_row(vec![button_link(&url, open_label)]));
                     }
                 }
                 vec![container(0x5865F2, inner)]
             }
-            None => vec![container(
-                0x5865F2,
-                vec![text_display(
-                    "Предпросмотр этой публикации уже вытеснен из кэша памяти - откройте ссылку на оригинал.",
-                )],
-            )],
+            None => {
+                let evicted_msg = match locale {
+                    BotLocale::Ru => "Предпросмотр этой публикации уже вытеснен из кэша памяти - откройте ссылку на оригинал.",
+                    BotLocale::En => "This article preview was evicted from memory cache - please use the source link.",
+                };
+                vec![container(0x5865F2, vec![text_display(evicted_msg)])]
+            }
         };
 
         respond_v2_message(&ctx.http, interaction, components, true).await?;
@@ -518,6 +568,7 @@ pub async fn handle_component_interaction(
                     LfgCardState {
                         title,
                         slots: parse_slots_from_description(&latest_desc),
+                        locale,
                     }
                 }
             };
@@ -555,14 +606,16 @@ pub async fn handle_component_interaction(
 
         // Новая Components V2 карточка LFG (с восстановлением из state.json после перезапуска)
         let Some(mut card) = store.load_lfg_card_durable(state_store, msg_id).await else {
+            let expired_msg = match locale {
+                BotLocale::Ru => "Эта карточка сбора команды уже вытеснена из истории - создайте новую через `/clash_lfg`.",
+                BotLocale::En => "This LFG card has expired from history - please create a new one with `/clash_lfg`.",
+            };
             interaction
                 .create_response(
                     &ctx.http,
                     CreateInteractionResponse::Message(
                         CreateInteractionResponseMessage::new()
-                            .content(
-                                "Эта карточка сбора команды уже вытеснена из истории - создайте новую через `/clash_lfg`.",
-                            )
+                            .content(expired_msg)
                             .ephemeral(true),
                     ),
                 )
@@ -570,15 +623,19 @@ pub async fn handle_component_interaction(
             return Ok(());
         };
 
-        if let Err(err_msg) =
+        if let Err(_err_msg) =
             InteractionStore::apply_lfg_action(&mut card.slots, action, interaction.user.id)
         {
+            let occupied_msg = match card.locale {
+                BotLocale::Ru => "Эта роль уже занята другим игроком.",
+                BotLocale::En => "This role is already claimed by another player.",
+            };
             interaction
                 .create_response(
                     &ctx.http,
                     CreateInteractionResponse::Message(
                         CreateInteractionResponseMessage::new()
-                            .content(err_msg)
+                            .content(occupied_msg)
                             .ephemeral(true),
                     ),
                 )
@@ -586,7 +643,7 @@ pub async fn handle_component_interaction(
             return Ok(());
         }
 
-        let updated_components = build_lfg_v2_components(&card.title, &card.slots);
+        let updated_components = build_lfg_v2_components(&card.title, &card.slots, card.locale);
         respond_v2_update(&ctx.http, interaction, updated_components).await?;
         store.save_lfg_card_durable(state_store, msg_id, card).await;
     }
@@ -619,13 +676,19 @@ mod tests {
     fn lfg_v2_card_builds_five_role_sections_inside_container() {
         let mut slots = HashMap::new();
         slots.insert(ClashRole::Top, UserId::new(77));
-        let comps = build_lfg_v2_components("Bandle City Cup", &slots);
-        assert_eq!(comps.len(), 1);
-        assert_eq!(comps[0]["type"], 17);
-        let inner = comps[0]["components"].as_array().unwrap();
+        let comps_ru = build_lfg_v2_components("Bandle City Cup", &slots, BotLocale::Ru);
+        assert_eq!(comps_ru.len(), 1);
+        assert_eq!(comps_ru[0]["type"], 17);
+        let inner = comps_ru[0]["components"].as_array().unwrap();
         let sections: Vec<_> = inner.iter().filter(|c| c["type"] == 9).collect();
         assert_eq!(sections.len(), 5);
         assert_eq!(sections[0]["accessory"]["label"], "Освободить");
         assert_eq!(sections[1]["accessory"]["label"], "Занять");
+
+        let comps_en = build_lfg_v2_components("Bandle City Cup", &slots, BotLocale::En);
+        let inner_en = comps_en[0]["components"].as_array().unwrap();
+        let sections_en: Vec<_> = inner_en.iter().filter(|c| c["type"] == 9).collect();
+        assert_eq!(sections_en[0]["accessory"]["label"], "Leave slot");
+        assert_eq!(sections_en[1]["accessory"]["label"], "Claim");
     }
 }

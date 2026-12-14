@@ -377,7 +377,7 @@ async fn lfg_v2_card_survives_restart_via_state_store() {
 
     let mut card = LfgCardState {
         title: "Bandle City Cup".into(),
-        slots: Default::default(),
+        ..Default::default()
     };
     InteractionStore::apply_lfg_action(&mut card.slots, "top", UserId::new(10)).unwrap();
     InteractionStore::apply_lfg_action(&mut card.slots, "mid", UserId::new(20)).unwrap();
