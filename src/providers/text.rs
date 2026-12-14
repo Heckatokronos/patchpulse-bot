@@ -18,13 +18,23 @@ pub fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
 }
 
 pub fn is_ui_boilerplate(text: &str) -> bool {
-    let lower = text.to_lowercase();
+    let lower = text.to_lowercase().replace(['’', '‘', '`'], "'");
     lower.contains("не помните свое имя пользователя")
+        || lower.contains("не помните своё имя пользователя")
         || lower.contains("помощи при входе в учетную запись")
-        || lower.contains("can't sign in")
+        || lower.contains("помощи при входе в учётную запись")
         || lower.contains("учетную запись riot")
+        || lower.contains("учётную запись riot")
         || lower.contains("политика конфиденциальности")
         || lower.contains("условия оказания услуг")
+        || lower.contains("can't sign in")
+        || lower.contains("can't remember your username")
+        || lower.contains("remember your username or password")
+        || lower.contains("sign-in help")
+        || lower.contains("sign in help")
+        || lower.contains("privacy notice")
+        || lower.contains("terms of service")
+        || lower.contains("cookie preferences")
 }
 
 /// Разворачивает макросы Steam ({STEAM_CLAN_LOC_IMAGE}, {STEAM_CLAN_IMAGE}),
@@ -887,5 +897,19 @@ mod tests {
         assert!(formatted.chars().count() <= 52, "{formatted:?}");
         assert!(!formatted.contains("**Baba**"), "{formatted:?}");
         assert!(formatted.ends_with("\n…"), "{formatted:?}");
+    }
+
+    #[test]
+    fn is_ui_boilerplate_filters_en_and_ru_riot_signin_notices() {
+        assert!(is_ui_boilerplate(
+            "Can’t remember your username or password? Visit our Sign-In Help page."
+        ));
+        assert!(is_ui_boilerplate("Can't sign in? Check your Riot Account."));
+        assert!(is_ui_boilerplate(
+            "Не помните своё имя пользователя или пароль?"
+        ));
+        assert!(!is_ui_boilerplate(
+            "Happy holidays, gamers! Welcome to the final patch of 2026!"
+        ));
     }
 }
