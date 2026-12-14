@@ -6,6 +6,7 @@ use crate::error::BotError;
 use crate::models::{BotMetrics, Game, NewsCategory};
 use crate::providers::cs2::Cs2Client;
 use crate::providers::deadlock::DeadlockClient;
+use crate::providers::dota2::Dota2Client;
 use crate::providers::riot::news::extract_lol_patch_number;
 use crate::providers::riot::RiotClient;
 use crate::storage::{BotLocale, GuildSettings, StateStore};
@@ -35,6 +36,7 @@ pub async fn run_background_poller(
     riot: Arc<RiotClient>,
     deadlock: Arc<DeadlockClient>,
     cs2: Arc<Cs2Client>,
+    dota2: Arc<Dota2Client>,
     store: Arc<StateStore>,
     interactions: Arc<InteractionStore>,
     delivery_gate: Arc<NewsDeliveryGate>,
@@ -62,7 +64,7 @@ pub async fn run_background_poller(
             p.guilds_count = guilds.len();
         });
 
-        info!("PatchPulse: запуск плановой проверки LoL, Deadlock и CS2");
+        info!("PatchPulse: запуск плановой проверки LoL, Deadlock, CS2 и Dota 2");
 
         let poll_fut = async {
             tokio::join!(
@@ -99,10 +101,21 @@ pub async fn run_background_poller(
                     &public_snapshot,
                     &guilds,
                 ),
+                poll_dota2(
+                    &publisher,
+                    &cfg,
+                    &dota2,
+                    &store,
+                    &interactions,
+                    &delivery_gate,
+                    &metrics,
+                    &public_snapshot,
+                    &guilds,
+                ),
             )
         };
 
-        let (lol_err, dl_err, cs2_err) = tokio::select! {
+        let (lol_err, dl_err, cs2_err, dota2_err) = tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     info!("PatchPulse: фоновый поллер прерван сигналом остановки.");
@@ -114,7 +127,7 @@ pub async fn run_background_poller(
         };
 
         metrics.record_poll_success();
-        if lol_err || dl_err || cs2_err {
+        if lol_err || dl_err || cs2_err || dota2_err {
             metrics.record_poll_error();
         }
     }
@@ -506,6 +519,70 @@ async fn poll_cs2(
         }
         Err(e) => {
             warn!("Не удалось получить новости CS2: {e}");
+            true
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn poll_dota2(
+    publisher: &DiscordPublisher<'_>,
+    cfg: &Config,
+    dota2: &Dota2Client,
+    store: &StateStore,
+    interactions: &InteractionStore,
+    delivery_gate: &NewsDeliveryGate,
+    metrics: &BotMetrics,
+    public_snapshot: &PublicSnapshot,
+    guilds: &HashMap<GuildId, GuildSettings>,
+) -> bool {
+    if let Ok(ver) = dota2.fetch_live_version().await {
+        metrics.update_presence(|p| {
+            p.dota2_patch = Some(format!("📌 Dota 2: build {ver}"));
+        });
+    }
+
+    match dota2.fetch_latest_news(cfg.news_fetch_limit).await {
+        Ok(articles) => {
+            public_snapshot.set_news(Game::Dota2, &articles);
+            if let Some(first) = articles.first() {
+                let hint = truncate_status("🛡️ Dota 2: ", &first.title);
+                metrics.update_presence(|p| p.dota2_latest = Some(hint));
+            }
+            if metrics
+                .presence
+                .read()
+                .map(|p| p.dota2_patch.is_none())
+                .unwrap_or(false)
+            {
+                if let Some(patch) = articles
+                    .iter()
+                    .find(|a| a.category == NewsCategory::PatchNotes)
+                {
+                    let hint = truncate_status("📌 Dota 2: ", &patch.title);
+                    metrics.update_presence(|p| p.dota2_patch = Some(hint));
+                }
+            }
+
+            for &guild_id in guilds.keys() {
+                if let Err(e) = publisher
+                    .deliver_news_for_guild(
+                        store,
+                        interactions,
+                        delivery_gate,
+                        guild_id,
+                        &articles,
+                        false,
+                    )
+                    .await
+                {
+                    error!("Ошибка публикации новости Dota 2 для {guild_id}: {e}");
+                }
+            }
+            false
+        }
+        Err(e) => {
+            warn!("Не удалось получить новости Dota 2: {e}");
             true
         }
     }

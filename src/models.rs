@@ -8,6 +8,7 @@ pub enum Game {
     LeagueOfLegends,
     Deadlock,
     CounterStrike2,
+    Dota2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,18 +103,20 @@ pub struct PresenceSnapshot {
     pub lol_patch: Option<String>,
     pub cs2_patch: Option<String>,
     pub deadlock_patch: Option<String>,
+    pub dota2_patch: Option<String>,
     pub lol_status: Option<String>,
     pub clash_status: Option<String>,
     pub lol_latest: Option<String>,
     pub deadlock_latest: Option<String>,
     pub cs2_latest: Option<String>,
+    pub dota2_latest: Option<String>,
     pub guilds_count: usize,
 }
 
 impl PresenceSnapshot {
     pub fn build_pool(&self) -> Vec<String> {
         let mut pool = vec![
-            "🎮 LoL • Deadlock • CS2".to_string(),
+            "🎮 LoL • Deadlock • CS2 • Dota 2".to_string(),
             "🔄 Free Champions • /rotation".to_string(),
             "⚔️ Clash LFG • /clash_lfg".to_string(),
         ];
@@ -125,6 +128,9 @@ impl PresenceSnapshot {
             pool.push(p.clone());
         }
         if let Some(p) = &self.deadlock_patch {
+            pool.push(p.clone());
+        }
+        if let Some(p) = &self.dota2_patch {
             pool.push(p.clone());
         }
         if self.guilds_count > 0 {
@@ -143,6 +149,9 @@ impl PresenceSnapshot {
             pool.push(s.clone());
         }
         if let Some(s) = &self.cs2_latest {
+            pool.push(s.clone());
+        }
+        if let Some(s) = &self.dota2_latest {
             pool.push(s.clone());
         }
 
@@ -238,7 +247,7 @@ impl BotMetrics {
         self.presence
             .read()
             .map(|g| g.build_pool())
-            .unwrap_or_else(|_| vec!["🎮 LoL • Deadlock • CS2".to_string()])
+            .unwrap_or_else(|_| vec!["🎮 LoL • Deadlock • CS2 • Dota 2".to_string()])
     }
 }
 

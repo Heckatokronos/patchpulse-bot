@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum NewsTarget {
-    #[name = "All games (LoL + Deadlock + CS2)"]
+    #[name = "All games (LoL + Deadlock + CS2 + Dota 2)"]
     All,
     #[name = "League of Legends"]
     Lol,
@@ -18,6 +18,8 @@ pub enum NewsTarget {
     Deadlock,
     #[name = "Counter-Strike 2"]
     Cs2,
+    #[name = "Dota 2"]
+    Dota2,
 }
 
 fn url_matches_target(url: &str, target: NewsTarget) -> bool {
@@ -34,6 +36,9 @@ fn url_matches_target(url: &str, target: NewsTarget) -> bool {
             lower.contains("/730")
                 || lower.contains("counter-strike")
                 || lower.contains("counterstrike")
+        }
+        NewsTarget::Dota2 => {
+            lower.contains("/570") || lower.contains("dota2") || lower.contains("dota-2")
         }
     }
 }
@@ -89,6 +94,14 @@ pub async fn news(
                     })
                     .await?;
             }
+            NewsTarget::Dota2 => {
+                ctx.data()
+                    .store
+                    .clear_seen_news_for_game(guild_id, Game::Dota2, |url| {
+                        url_matches_target(url, NewsTarget::Dota2)
+                    })
+                    .await?;
+            }
         }
     }
 
@@ -100,6 +113,7 @@ pub async fn news(
     let mut lol_sent = 0usize;
     let mut deadlock_sent = 0usize;
     let mut cs2_sent = 0usize;
+    let mut dota2_sent = 0usize;
 
     if matches!(target, NewsTarget::All | NewsTarget::Lol) && settings.lol_channel.is_some() {
         let articles = ctx
@@ -149,6 +163,20 @@ pub async fn news(
             .await?;
     }
 
+    if matches!(target, NewsTarget::All | NewsTarget::Dota2) && settings.dota2_channel.is_some() {
+        let articles = ctx.data().dota2.fetch_latest_news(limit).await?;
+        dota2_sent = publisher
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                &articles,
+                reset,
+            )
+            .await?;
+    }
+
     let msg = match locale {
         BotLocale::Ru => {
             let cache_note = if reset {
@@ -157,12 +185,13 @@ pub async fn news(
                     NewsTarget::Lol => " (кэш LoL очищен)",
                     NewsTarget::Deadlock => " (кэш Deadlock очищен)",
                     NewsTarget::Cs2 => " (кэш CS2 очищен)",
+                    NewsTarget::Dota2 => " (кэш Dota 2 очищен)",
                 }
             } else {
                 ""
             };
             format!(
-                "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** LoL, **{deadlock_sent}** Deadlock и **{cs2_sent}** CS2."
+                "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** LoL, **{deadlock_sent}** Deadlock, **{cs2_sent}** CS2 и **{dota2_sent}** Dota 2."
             )
         }
         BotLocale::En => {
@@ -172,12 +201,13 @@ pub async fn news(
                     NewsTarget::Lol => " (LoL cache cleared)",
                     NewsTarget::Deadlock => " (Deadlock cache cleared)",
                     NewsTarget::Cs2 => " (CS2 cache cleared)",
+                    NewsTarget::Dota2 => " (Dota 2 cache cleared)",
                 }
             } else {
                 ""
             };
             format!(
-                "✅ Check complete{cache_note}: posted **{lol_sent}** LoL, **{deadlock_sent}** Deadlock, and **{cs2_sent}** CS2."
+                "✅ Check complete{cache_note}: posted **{lol_sent}** LoL, **{deadlock_sent}** Deadlock, **{cs2_sent}** CS2, and **{dota2_sent}** Dota 2."
             )
         }
     };

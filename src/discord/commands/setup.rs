@@ -78,6 +78,10 @@ pub async fn setup(
     #[channel_types("Text")]
     cs2_channel: Option<Channel>,
 
+    #[description = "Text channel for Dota 2 patch notes and news"]
+    #[channel_types("Text")]
+    dota2_channel: Option<Channel>,
+
     #[description = "Role to ping on major patch notes"] patch_role: Option<Role>,
 
     #[description = "Role to ping on Clash announcements and reminders"] clash_role: Option<Role>,
@@ -106,6 +110,7 @@ pub async fn setup(
                 s.clash_voice_channel = clash_voice.as_ref().map(|c| c.id());
                 s.deadlock_channel = deadlock_channel.as_ref().map(|c| c.id());
                 s.cs2_channel = cs2_channel.as_ref().map(|c| c.id());
+                s.dota2_channel = dota2_channel.as_ref().map(|c| c.id());
                 s.patch_role = patch_role.as_ref().map(|r| r.id);
                 s.clash_role = clash_role.as_ref().map(|r| r.id);
                 s.tts_role = tts_role.as_ref().map(|r| r.id);
@@ -121,6 +126,9 @@ pub async fn setup(
                 }
                 if let Some(ch) = &cs2_channel {
                     s.cs2_channel = Some(ch.id());
+                }
+                if let Some(ch) = &dota2_channel {
+                    s.dota2_channel = Some(ch.id());
                 }
                 if let Some(role) = &patch_role {
                     s.patch_role = Some(role.id);
@@ -182,6 +190,7 @@ pub async fn setup(
 - Голосовой канал Clash: {}\n\
 - Новости Deadlock: {}\n\
 - Новости CS2: {}\n\
+- Новости Dota 2: {}\n\
 - Пинг на патчноуты: {}\n\
 - Пинг на Clash: {}\n\
 - Доступ к TTS: {}\n\
@@ -193,6 +202,7 @@ pub async fn setup(
                 fmt_ch(settings.clash_voice_channel),
                 fmt_ch(settings.deadlock_channel),
                 fmt_ch(settings.cs2_channel),
+                fmt_ch(settings.dota2_channel),
                 fmt_role(settings.patch_role, "*без пинга*"),
                 fmt_role(settings.clash_role, "*без пинга*"),
                 fmt_role(settings.tts_role, "*все участники*"),
@@ -216,6 +226,7 @@ pub async fn setup(
 - Clash voice channel: {}\n\
 - Deadlock news: {}\n\
 - CS2 news: {}\n\
+- Dota 2 news: {}\n\
 - Patch notes ping: {}\n\
 - Clash ping: {}\n\
 - TTS access role: {}\n\
@@ -227,6 +238,7 @@ pub async fn setup(
                 fmt_ch(settings.clash_voice_channel),
                 fmt_ch(settings.deadlock_channel),
                 fmt_ch(settings.cs2_channel),
+                fmt_ch(settings.dota2_channel),
                 fmt_role(settings.patch_role, "*no ping*"),
                 fmt_role(settings.clash_role, "*no ping*"),
                 fmt_role(settings.tts_role, "*everyone*"),

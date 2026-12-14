@@ -511,6 +511,7 @@ impl<'a> DiscordPublisher<'a> {
             Game::LeagueOfLegends => (settings.lol_channel, 0xC89B3C, "League of Legends"),
             Game::Deadlock => (settings.deadlock_channel, 0xE05A2B, "Deadlock • Valve"),
             Game::CounterStrike2 => (settings.cs2_channel, 0xDE9B35, "Counter-Strike 2 • Valve"),
+            Game::Dota2 => (settings.dota2_channel, 0xC23C2A, "Dota 2 • Valve"),
         };
 
         let Some(channel) = target_channel else {
@@ -673,6 +674,7 @@ impl<'a> DiscordPublisher<'a> {
                 Game::LeagueOfLegends => settings.lol_channel,
                 Game::Deadlock => settings.deadlock_channel,
                 Game::CounterStrike2 => settings.cs2_channel,
+                Game::Dota2 => settings.dota2_channel,
             };
             if target_channel.is_none() {
                 continue;

@@ -111,6 +111,7 @@ struct SnapshotInner {
     clash: Vec<PublicClashEvent>,
     deadlock_news: Vec<PublicArticle>,
     cs2_news: Vec<PublicArticle>,
+    dota2_news: Vec<PublicArticle>,
 }
 
 /// Потокобезопасный публичный кэш только-для-чтения для локального API сайта.
@@ -208,6 +209,7 @@ impl PublicSnapshot {
                 }
                 Game::Deadlock => g.deadlock_news = mapped,
                 Game::CounterStrike2 => g.cs2_news = mapped,
+                Game::Dota2 => g.dota2_news = mapped,
             }
         }
     }
@@ -276,6 +278,7 @@ impl PublicSnapshot {
                 "lol": lol_news,
                 "deadlock": snap.deadlock_news,
                 "cs2": snap.cs2_news,
+                "dota2": snap.dota2_news,
             }
         });
 
@@ -622,6 +625,18 @@ mod tests {
                 image_url: None,
             }],
         );
+        snap.set_news(
+            Game::Dota2,
+            &[NewsArticle {
+                game: Game::Dota2,
+                category: NewsCategory::PatchNotes,
+                url: "https://store.steampowered.com/news/app/570/view/1".into(),
+                title: "Gameplay Update 7.38".into(),
+                description: "Dota 2 balance notes".into(),
+                full_description: "Dota 2 balance notes".into(),
+                image_url: None,
+            }],
+        );
         let metrics = Arc::new(BotMetrics::new());
         let (tx, rx) = watch::channel(false);
 
@@ -660,6 +675,7 @@ mod tests {
         assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
         assert!(ok.contains("Minor Update"), "{ok}");
         assert!(ok.contains("Patch 26.24 Notes"), "{ok}");
+        assert!(ok.contains("Gameplay Update 7.38"), "{ok}");
         assert!(ok.contains("X-Content-Type-Options: nosniff"), "{ok}");
 
         let ok_ru = send_raw(
