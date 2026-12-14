@@ -1,75 +1,95 @@
 # PatchPulse Bot `v0.6.0`
 
-Высокопроизводительный Discord-бот на Rust для мониторинга обновлений **League of Legends**, **Deadlock** и **Counter-Strike 2**, анонсов и напоминаний о турнирах **Clash**, а также потоковой голосовой озвучки (TTS) с минимальной задержкой.
+**English** | [Русский](README.ru.md)
+
+High-performance Discord bot written in Rust for tracking official updates in **League of Legends**, **Deadlock**, and **Counter-Strike 2**, automating **Clash** tournaments & 5-stack LFG cards, and streaming low-latency voice **TTS**.
+
+- **Website:** [slatejournal.xyz](https://slatejournal.xyz)
+- **Invite Bot:** [Add PatchPulse to your Discord server](https://discord.com/oauth2/authorize?client_id=1280789390100005015)
 
 ---
 
-## Возможности
+## Features
 
-### Игровой мониторинг и уведомления
-* **Новости и патчноуты LoL, Deadlock и CS2:** регулярный опрос официальных лент Riot Games, форума Deadlock (RSS) и Steam News API с публикацией форматированных карточек, обложек, ссылок на оригинал и опциональных авто-веток обсуждения.
-* **Турниры Clash:** отслеживание расписания League of Legends, идемпотентное создание/обновление/отмена событий Discord Scheduled Events, напоминания перед стартом и интерактивный сбор состава `/clash_lfg`.
-* **Статус серверов и ротация чемпионов LoL:** проверка инцидентов и техработ (`/status`) и текущей бесплатной ротации чемпионов (`/rotation`).
-* **Ротация статуса бота:** автоматическое обновление активности (Rich Presence) с актуальными версиями патчей и ближайшим Clash.
+### Game Monitoring & Discord Cards
+- **Patch Notes for LoL, Deadlock & CS2:** polls official Riot Games news, Deadlock forum RSS, and Steam News API. Formats Steam patch notes with native section headings and groups consecutive hero/map tweaks under shared headers.
+- **Interactive Discord Components v2:** compact cards with cover art, a `Read more` ephemeral modal for long changelogs, direct source links, in-place refresh buttons on `/status` and `/health`, and optional auto-threads for major patches.
+- **Per-Server Localization (EN / RU):** defaults to **English** (`en-us` / `en_US`). Admins can switch any server to **Russian** (`ru-ru` / `ru_RU`) anytime via `/language` or `/setup`, dynamically switching bot replies, LoL news, Riot server status translations, and Data Dragon champion names.
+- **Clash Automation & LFG:** idempotently creates, reschedules, and cancels Discord Scheduled Events for Clash phases, posts lock-in reminders, and provides persistent `/clash_lfg` 5-role signup cards that survive bot restarts.
+- **Live Server Status & Champion Rotation:** `/status` for Riot incidents & maintenance notices, `/rotation` for weekly free standard and new-player champion pools, and rotating Rich Presence with live patch numbers.
 
-### Голосовой модуль (Low-Latency TTS)
-* **Потоковый синтез речи (`edge-tts-daemon` + `Songbird 0.6`):** локальный HTTP-демон отдаёт аудиопоток чанками, а фоновый RAM-буфер развязывает чтение HTTP и очередь Songbird, исключая обрыв длинных очередей по таймауту.
-* **RAM-кэш и автовыбор языка:** кэширование последних 150 озвученных фраз в оперативной памяти, автоматическое переключение между русскими (`DmitryNeural`, `SvetlanaNeural`) и английскими (`ChristopherNeural`, `JennyNeural`) голосами с сохранением пола.
-* **Озвучка из ЛС с именем отправителя:** при отправке сообщения боту в личные сообщения он зачитывает его в голосовом канале пользователя, озвучивая никнейм автора (с подавлением повтора ника при сообщениях подряд чаще чем раз в 20 секунд).
-* **Умное управление каналом:** упорядоченная очередь на сервер, автовыход при уходе всех участников и отключение по таймауту неактивности (по умолчанию 15 минут).
+### Low-Latency Voice TTS
+- **Streaming Synthesis (`edge-tts-daemon` + `Songbird 0.6`):** local HTTP daemon streams audio chunks over IPv4 (`~1.2s` start latency) into an async RAM buffer feeding Songbird's mono voice pipeline.
+- **Smart Language Switching & RAM Cache:** caches the latest 150 phrases in memory (never written to disk or logs) and automatically switches between English (`ChristopherNeural`, `JennyNeural`) and Russian (`DmitryNeural`, `SvetlanaNeural`) voices while preserving gender.
+- **DM-to-Voice & Queue Management:** DM the bot while in voice to speak directly without cluttering text channels (announces sender nickname with 20s deduplication). Automatically leaves empty or idle channels.
 
----
-
-## Команды бота
-
-| Команда | Описание |
-|---|---|
-| `/setup` | Настройка каналов для LoL, Deadlock, CS2, Clash, ролей пинга, доступа к TTS (`tts_role`), авто-веток и фильтра новостей LoL |
-| `/news` | Принудительная проверка или перевыгрузка последних новостей (для администраторов) |
-| `/status` | Проверить статус серверов League of Legends |
-| `/clash` | Показать расписание ближайших турниров Clash |
-| `/clash_lfg` | Создать интерактивную карточку сбора команды на Clash по ролям |
-| `/rotation` | Показать текущую бесплатную ротацию чемпионов LoL |
-| `/health` | Диагностика аптайма, состояния Riot API Key, источников Deadlock и `state.json` (для администраторов) |
-| `/say <текст>` | Озвучить фразу в текущем голосовом канале пользователя на этом сервере |
-| `/voice <голос>` | Выбрать персональный голос TTS (Дмитрий, Светлана, Christopher, Jenny) |
-| `/stop` | Остановить текущую озвучку и очистить очередь TTS |
-| `/leave` | Принудительно отключить бота от голосового канала |
-
-> **Совет:** помимо команды `/say`, достаточно написать текст напрямую в личные сообщения боту, находясь в голосовом канале сервера.
+### Optional Read-Only Web API
+- Strictly bound to loopback (`127.0.0.1` / `::1`), `GET`-only, protected by constant-time `X-Internal-Token` verification.
+- Serves `/api/v1/public/health` and `/api/v1/public/overview?locale=en|ru` with sanitized public snapshots (uptime, server count, game news, status alerts, rotation, Clash schedule) and **zero** Discord IDs, secrets, or TTS content.
 
 ---
 
-## Переменные окружения (`.env`)
+## Slash Commands
 
-| Переменная | По умолчанию | Описание |
+| Command | Access | Description |
 |---|---|---|
-| `DISCORD_TOKEN` | *(обязательно)* | Токен Discord-бота |
-| `RIOT_API_KEY` | *(обязательно)* | Ключ Riot Games Developer API |
-| `RIOT_PLATFORM` | `ru` | Регион платформы Riot (`ru`, `euw1`, `na1` и др.) |
-| `RIOT_NEWS_LOCALE` | `ru-ru` | Локаль новостей и патчноутов |
-| `STATE_PATH` | `state.json` | Путь к файлу хранения настроек серверов и голосов |
-| `POLL_INTERVAL_SECS` | `300` | Интервал проверки патчей и Clash (сек) |
-| `PRESENCE_ROTATE_SECS` | `45` | Интервал смены статуса бота (сек) |
-| `NEWS_FETCH_LIMIT` | `5` | Количество проверяемых новостей за один цикл |
-| `CLASH_REMIND_MINS` | `35` | За сколько минут до старта напоминать о Clash |
-| `TTS_DAEMON_URL` | `http://127.0.0.1:8765/tts` | URL локального HTTP-демона `edge-tts` |
-| `EDGE_TTS_BIN` | `edge-tts` | Путь к CLI-бинарнику (резервный фолбэк при недоступности демона) |
-| `TTS_RATE` | `+0%` | Темп речи (`+0%` - естественная скорость) |
-| `TTS_TIMEOUT_SECS` | `12` | Базовый сетевой таймаут генерации речи (сек) |
-| `TTS_MAX_CHARS` | `500` | Максимальная длина одного сообщения для озвучки |
-| `TTS_IDLE_TIMEOUT_SECS` | `900` | Таймаут автовыхода из пустого/неактивного войс-канала (сек) |
+| `/setup` | Admin | Bind channels for LoL, Deadlock, CS2, Clash voice, ping roles, TTS role, auto-threads, LoL news filter, and server language |
+| `/language` | Admin | Switch server language (`English` / `Russian`) for bot UI and Riot API feeds |
+| `/news` | Admin | Manually check or repost the latest updates for a specific game (with optional per-game cache reset) |
+| `/health` | Admin | Ephemeral diagnostics: uptime, Riot API key health, Deadlock feed status, RAM cache, and `state.json` size |
+| `/status` | Everyone | Live League of Legends server status with an inline Refresh button and Riot Status link |
+| `/rotation` | Everyone | Weekly free League of Legends champion rotation (main pool & new-player pool) |
+| `/clash` | Everyone | Upcoming Clash tournament schedule with automatic Discord local timestamps |
+| `/clash_lfg` | Server | Interactive 5-role Clash signup card (`Top`, `Jungle`, `Mid`, `Bot`, `Support`) |
+| `/say <text>` | Server | Speak a phrase in your current voice channel |
+| `/voice <preset>` | Everyone | Select your personal TTS voice (`Dmitry`, `Svetlana`, `Christopher`, `Jenny`) |
+| `/stop` | Everyone | Immediately stop TTS playback and clear your queue |
+| `/leave` | Server | Disconnect the bot from the voice channel |
+
+> **Tip:** Besides `/say`, you can message the bot directly in DMs while sitting in a voice channel.
 
 ---
 
-## Сборка и деплой
+## Environment Variables (`.env`)
 
-Проект проверяется тестами (`cargo test --locked --all-targets`) и собирается в статический Linux-бинарник (`x86_64-unknown-linux-musl`) через GitHub Actions при пуше в ветку `main`.
+| Variable | Default | Description |
+|---|---|---|
+| `DISCORD_TOKEN` | *(required)* | Discord bot token |
+| `RIOT_API_KEY` | *(required)* | Riot Games Developer API key |
+| `RIOT_PLATFORM` | `ru` | Riot platform routing region (`ru`, `euw1`, `na1`, etc.) |
+| `RIOT_NEWS_LOCALE` | `en-us` | Fallback Riot news locale (`en-us`, `ru-ru`, etc.; overridden per server via `/language`) |
+| `STATE_PATH` | `state.json` | Path to persistent JSON state file |
+| `POLL_INTERVAL_SECS` | `300` | Background polling interval in seconds |
+| `PRESENCE_ROTATE_SECS` | `45` | Bot status rotation interval in seconds |
+| `NEWS_FETCH_LIMIT` | `5` | Max articles checked per game per cycle |
+| `CLASH_REMIND_MINS` | `35` | Minutes before Clash start to send a reminder |
+| `TTS_DAEMON_URL` | `http://127.0.0.1:8765/tts` | Local `edge-tts-daemon` HTTP endpoint |
+| `EDGE_TTS_BIN` | `edge-tts` | Fallback CLI binary path if the daemon is unreachable |
+| `TTS_RATE` | `+0%` | Speech rate adjustment |
+| `TTS_TIMEOUT_SECS` | `12` | Speech synthesis timeout in seconds |
+| `TTS_MAX_CHARS` | `500` | Maximum message length for TTS |
+| `TTS_IDLE_TIMEOUT_SECS` | `900` | Auto-disconnect timeout for idle voice channels (seconds) |
+| `WEB_API_BIND` | `127.0.0.1:8766` | Loopback bind address for optional read-only site API |
+| `WEB_API_TOKEN` | *(empty = off)* | Long random secret enabling the local read-only Web API (`X-Internal-Token`) |
 
-### Развёртывание на VPS (`/opt/patchpulse-bot`)
-1. Установить Python-пакет `edge-tts` и запустить systemd-сервис `edge-tts-daemon` (`tts_daemon.py` на `127.0.0.1:8765`).
-2. Заполнить `/opt/patchpulse-bot/.env` по шаблону `.env.example`.
-3. Обновить бинарник и перезапустить службу:
+---
+
+## Build & Deployment
+
+Every push to `main` runs `cargo test --locked --all-targets` and builds a static Linux binary (`x86_64-unknown-linux-musl`) via GitHub Actions.
+
+### VPS Setup (`/opt/patchpulse-bot`)
+1. Install Python package `edge-tts` and run `deploy/tts_daemon.py` as systemd service `edge-tts-daemon` on `127.0.0.1:8765`.
+2. Create `/opt/patchpulse-bot/.env` based on [`.env.example`](.env.example).
+3. Update the binary and restart the service:
    ```bash
    /opt/patchpulse-bot/update.sh
    ```
+
+---
+
+## Legal Notice
+
+PatchPulse Bot isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
+
+Steam, Deadlock, and Counter-Strike 2 are trademarks or registered trademarks of Valve Corporation. PatchPulse Bot is an independent community project and is not affiliated with Valve Corporation or Discord Inc.
