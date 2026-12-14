@@ -32,6 +32,8 @@ mod streamed_voice {
             tts_idle_timeout_secs: 900,
             tts_rate: "+0%".into(),
             tts_daemon_url: url,
+            web_api_bind: "127.0.0.1:8766".into(),
+            web_api_token: None,
         };
         let tracker = Arc::new(VoiceTracker::new());
         let server = tokio::spawn(async move {
@@ -101,6 +103,8 @@ mod streamed_voice {
             tts_idle_timeout_secs: 900,
             tts_rate: "+0%".into(),
             tts_daemon_url: url,
+            web_api_bind: "127.0.0.1:8766".into(),
+            web_api_token: None,
         };
         let tracker = Arc::new(VoiceTracker::new());
         let server = tokio::spawn(async move {

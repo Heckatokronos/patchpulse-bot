@@ -1,3 +1,4 @@
+use patchpulse_bot::api::{self, PublicSnapshot};
 use patchpulse_bot::config::{Config, APP_VERSION};
 use patchpulse_bot::discord::interactions::InteractionStore;
 use patchpulse_bot::discord::publisher::NewsDeliveryGate;
@@ -37,6 +38,7 @@ async fn main() -> error::Result<()> {
     let interactions = Arc::new(InteractionStore::new());
     let delivery_gate = Arc::new(NewsDeliveryGate::new());
     let metrics = Arc::new(BotMetrics::new());
+    let public_snapshot = Arc::new(PublicSnapshot::new());
     let voice_tracker = Arc::new(VoiceTracker::new());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -75,6 +77,17 @@ async fn main() -> error::Result<()> {
 
     let http = Arc::clone(&client.http);
 
+    let api_handle = cfg.web_api_token.clone().map(|token| {
+        tokio::spawn(api::run_public_api(
+            cfg.web_api_bind.clone(),
+            token,
+            Arc::clone(&public_snapshot),
+            Arc::clone(&metrics),
+            cfg.riot_platform.clone(),
+            shutdown_rx.clone(),
+        ))
+    });
+
     let poller_handle = tokio::spawn(worker::run_background_poller(
         http,
         cfg,
@@ -85,6 +98,7 @@ async fn main() -> error::Result<()> {
         interactions,
         delivery_gate,
         metrics,
+        public_snapshot,
         shutdown_rx,
     ));
 
@@ -99,6 +113,9 @@ async fn main() -> error::Result<()> {
     info!("Запуск PatchPulse v{APP_VERSION}...");
     client.start().await?;
     let _ = poller_handle.await;
+    if let Some(handle) = api_handle {
+        let _ = handle.await;
+    }
     info!("PatchPulse корректно остановлен.");
 
     Ok(())

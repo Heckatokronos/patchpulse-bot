@@ -23,6 +23,8 @@ pub struct Config {
     pub tts_idle_timeout_secs: u64,
     pub tts_rate: String,
     pub tts_daemon_url: String,
+    pub web_api_bind: String,
+    pub web_api_token: Option<String>,
 }
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -57,6 +59,11 @@ impl Config {
             tts_rate: env::var("TTS_RATE").unwrap_or_else(|_| "+0%".into()),
             tts_daemon_url: env::var("TTS_DAEMON_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8765/tts".into()),
+            web_api_bind: env::var("WEB_API_BIND").unwrap_or_else(|_| "127.0.0.1:8766".into()),
+            web_api_token: env::var("WEB_API_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         }
     }
 }

@@ -1,8 +1,9 @@
+use crate::api::PublicSnapshot;
 use crate::config::Config;
 use crate::discord::interactions::InteractionStore;
 use crate::discord::publisher::{DiscordPublisher, NewsDeliveryGate};
 use crate::error::BotError;
-use crate::models::{BotMetrics, NewsCategory};
+use crate::models::{BotMetrics, Game, NewsCategory};
 use crate::providers::cs2::Cs2Client;
 use crate::providers::deadlock::DeadlockClient;
 use crate::providers::riot::news::extract_lol_patch_number;
@@ -38,6 +39,7 @@ pub async fn run_background_poller(
     interactions: Arc<InteractionStore>,
     delivery_gate: Arc<NewsDeliveryGate>,
     metrics: Arc<BotMetrics>,
+    public_snapshot: Arc<PublicSnapshot>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut ticker = interval(TokioDuration::from_secs(cfg.poll_interval_secs.max(1)));
@@ -72,6 +74,7 @@ pub async fn run_background_poller(
                     &interactions,
                     &delivery_gate,
                     &metrics,
+                    &public_snapshot,
                     &guilds,
                 ),
                 poll_deadlock(
@@ -82,6 +85,7 @@ pub async fn run_background_poller(
                     &interactions,
                     &delivery_gate,
                     &metrics,
+                    &public_snapshot,
                     &guilds,
                 ),
                 poll_cs2(
@@ -92,6 +96,7 @@ pub async fn run_background_poller(
                     &interactions,
                     &delivery_gate,
                     &metrics,
+                    &public_snapshot,
                     &guilds,
                 ),
             )
@@ -124,6 +129,7 @@ async fn poll_lol(
     interactions: &InteractionStore,
     delivery_gate: &NewsDeliveryGate,
     metrics: &BotMetrics,
+    public_snapshot: &PublicSnapshot,
     guilds: &HashMap<GuildId, GuildSettings>,
 ) -> bool {
     let mut had_errors = false;
@@ -132,6 +138,7 @@ async fn poll_lol(
     match riot.fetch_status().await {
         Ok(alerts) => {
             metrics.set_riot_status_auth(false);
+            public_snapshot.set_status(&alerts);
             let status_line = if alerts.is_empty() {
                 "✅ LoL: серверы в норме".to_string()
             } else {
@@ -178,6 +185,13 @@ async fn poll_lol(
             metrics.set_riot_clash_auth(false);
 
             let now = Utc::now();
+            let active_events: Vec<_> = entries
+                .iter()
+                .filter(|e| !e.cancelled && e.event.start_time > now)
+                .map(|e| e.event.clone())
+                .collect();
+            public_snapshot.set_clash(&active_events);
+
             let next_clash = entries
                 .iter()
                 .find(|e| !e.cancelled && e.event.start_time > now);
@@ -281,6 +295,7 @@ async fn poll_lol(
     let mut found_official_patch = false;
     match riot.fetch_latest_news(cfg.news_fetch_limit).await {
         Ok(articles) => {
+            public_snapshot.set_news(Game::LeagueOfLegends, &articles);
             if let Some(first) = articles.first() {
                 let hint = truncate_status("📘 LoL: ", &first.title);
                 metrics.update_presence(|p| p.lol_latest = Some(hint));
@@ -333,6 +348,12 @@ async fn poll_lol(
         }
     }
 
+    if !any_riot_unauthorized && public_snapshot.rotation_is_stale(1800) {
+        if let Ok(rotation) = riot.fetch_champion_rotation().await {
+            public_snapshot.set_rotation(&rotation);
+        }
+    }
+
     had_errors
 }
 
@@ -345,6 +366,7 @@ async fn poll_deadlock(
     interactions: &InteractionStore,
     delivery_gate: &NewsDeliveryGate,
     metrics: &BotMetrics,
+    public_snapshot: &PublicSnapshot,
     guilds: &HashMap<GuildId, GuildSettings>,
 ) -> bool {
     match deadlock
@@ -354,6 +376,7 @@ async fn poll_deadlock(
         Ok(report) => {
             metrics.record_deadlock_sources(report.rss_ok, report.steam_ok);
             let articles = report.articles;
+            public_snapshot.set_news(Game::Deadlock, &articles);
 
             if let Some(first) = articles.first() {
                 let hint = truncate_status("🔮 Deadlock: ", &first.title);
@@ -401,6 +424,7 @@ async fn poll_cs2(
     interactions: &InteractionStore,
     delivery_gate: &NewsDeliveryGate,
     metrics: &BotMetrics,
+    public_snapshot: &PublicSnapshot,
     guilds: &HashMap<GuildId, GuildSettings>,
 ) -> bool {
     if let Ok(ver) = cs2.fetch_live_version().await {
@@ -411,6 +435,7 @@ async fn poll_cs2(
 
     match cs2.fetch_latest_news(cfg.news_fetch_limit).await {
         Ok(articles) => {
+            public_snapshot.set_news(Game::CounterStrike2, &articles);
             if let Some(first) = articles.first() {
                 let hint = truncate_status("🔫 CS2: ", &first.title);
                 metrics.update_presence(|p| p.cs2_latest = Some(hint));
