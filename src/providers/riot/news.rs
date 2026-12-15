@@ -268,7 +268,7 @@ pub fn extract_valorant_patch_number(title: &str, url: &str) -> Option<String> {
     let lower_url = url.to_ascii_lowercase();
     if let Some(pos) = lower_url.find("patch-notes-") {
         let rest = &lower_url[pos + 12..];
-        let mut parts = rest.split('-');
+        let mut parts = rest.split(['-', '/', '?', '#']);
         if let (Some(major), Some(minor)) = (parts.next(), parts.next()) {
             if (1..=2).contains(&major.len())
                 && (1..=2).contains(&minor.len())
