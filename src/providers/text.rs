@@ -17,8 +17,64 @@ pub fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
+fn is_standalone_cta_label(lower: &str) -> bool {
+    let cleaned = lower.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '↗' | '→' | '←' | '»' | '«' | '>' | '<' | '!' | '.' | ':' | '-' | '–' | '—' | '•'
+        ) || c.is_whitespace()
+    });
+    matches!(
+        cleaned,
+        "погасить код"
+            | "активировать код"
+            | "подробнее"
+            | "узнать больше"
+            | "читать далее"
+            | "читать полностью"
+            | "смотреть"
+            | "смотреть сейчас"
+            | "смотреть трейлер"
+            | "играть бесплатно"
+            | "играть сейчас"
+            | "скачать"
+            | "подписаться"
+            | "войти"
+            | "зарегистрироваться"
+            | "купить"
+            | "перейти"
+            | "открыть"
+            | "наверх"
+            | "к началу"
+            | "поделиться"
+            | "redeem code"
+            | "redeem now"
+            | "redeem"
+            | "learn more"
+            | "read more"
+            | "watch now"
+            | "watch trailer"
+            | "play free"
+            | "play now"
+            | "play for free"
+            | "download"
+            | "sign up"
+            | "sign in"
+            | "log in"
+            | "subscribe"
+            | "buy now"
+            | "shop now"
+            | "top of post"
+            | "back to top"
+            | "share"
+    )
+}
+
 pub fn is_ui_boilerplate(text: &str) -> bool {
     let lower = text.to_lowercase().replace(['’', '‘', '`'], "'");
+    if is_standalone_cta_label(&lower) {
+        return true;
+    }
     lower.contains("не помните свое имя пользователя")
         || lower.contains("не помните своё имя пользователя")
         || lower.contains("помощи при входе в учетную запись")
@@ -171,6 +227,214 @@ fn strip_markup(input: &str, strip_bbcode: bool) -> String {
     out
 }
 
+/// Извлекает имя HTML-тега (в нижнем регистре) и флаг закрывающего тега из среза внутри `<...>`.
+fn parse_html_tag_name(inner: &str) -> (bool, String) {
+    let trimmed = inner.trim();
+    let (is_closing, rest) = match trimmed.strip_prefix('/') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, trimmed),
+    };
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (is_closing, name)
+}
+
+fn is_button_like_anchor(inner: &str) -> bool {
+    let lower = inner.to_ascii_lowercase();
+    lower.contains("role=\"button\"")
+        || lower.contains("role='button'")
+        || lower.contains("class=\"button")
+        || lower.contains("class='button")
+        || lower.contains(" button")
+        || lower.contains("btn-")
+        || lower.contains("cta-")
+}
+
+/// Преобразует HTML-блоки в читаемый текст: вырезает `<script>`/`<style>`/`<svg>`/`<button>`
+/// целиком, выделяет заголовки `<h1>..<h4>` в `### ...`, а `<h5>..<h6>` в `**...**`,
+/// и сохраняет переносы строк на границах абзацев и списков без склеивания слов.
+fn render_html_to_text(input: &str, strip_bbcode: bool) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut skip_until_tag: Option<&'static str> = None;
+    let mut heading: Option<(u8, String)> = None;
+
+    let flush_heading = |heading: &mut Option<(u8, String)>, out: &mut String| {
+        if let Some((level, raw_h)) = heading.take() {
+            let clean = decode_html_entities(&raw_h)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !clean.is_empty() {
+                if !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+                if level <= 4 {
+                    out.push_str("### ");
+                    out.push_str(&clean);
+                } else {
+                    out.push_str("**");
+                    out.push_str(&clean);
+                    out.push_str("**");
+                }
+                out.push('\n');
+            }
+        }
+    };
+
+    while i < len {
+        let ch = chars[i];
+
+        if ch == '<'
+            && i + 1 < len
+            && (chars[i + 1].is_ascii_alphabetic() || matches!(chars[i + 1], '/' | '!' | '?'))
+        {
+            let mut j = i + 2;
+            let mut found_end = None;
+            let limit = (i + 512).min(len);
+            while j < limit {
+                if chars[j] == '>' {
+                    found_end = Some(j);
+                    break;
+                }
+                if chars[j] == '<' {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found_end {
+                let inner: String = chars[i + 1..end].iter().collect();
+                let (is_closing, tag) = parse_html_tag_name(&inner);
+                let is_self_closing = inner.trim_end().ends_with('/');
+
+                if let Some(target) = skip_until_tag {
+                    if is_closing && tag == target {
+                        skip_until_tag = None;
+                    }
+                    i = end + 1;
+                    continue;
+                }
+
+                if !is_closing && !is_self_closing {
+                    match tag.as_str() {
+                        "script" => {
+                            skip_until_tag = Some("script");
+                            i = end + 1;
+                            continue;
+                        }
+                        "style" => {
+                            skip_until_tag = Some("style");
+                            i = end + 1;
+                            continue;
+                        }
+                        "noscript" => {
+                            skip_until_tag = Some("noscript");
+                            i = end + 1;
+                            continue;
+                        }
+                        "svg" => {
+                            skip_until_tag = Some("svg");
+                            i = end + 1;
+                            continue;
+                        }
+                        "button" => {
+                            skip_until_tag = Some("button");
+                            i = end + 1;
+                            continue;
+                        }
+                        "a" if is_button_like_anchor(&inner) => {
+                            skip_until_tag = Some("a");
+                            i = end + 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
+                match tag.as_str() {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        let level = tag.as_bytes()[1].saturating_sub(b'0');
+                        if is_closing {
+                            flush_heading(&mut heading, &mut out);
+                        } else {
+                            flush_heading(&mut heading, &mut out);
+                            heading = Some((level, String::new()));
+                        }
+                    }
+                    "br" => {
+                        if let Some((_, ref mut buf)) = heading {
+                            buf.push(' ');
+                        } else {
+                            out.push('\n');
+                        }
+                    }
+                    "li" => {
+                        flush_heading(&mut heading, &mut out);
+                        if is_closing {
+                            out.push('\n');
+                        } else {
+                            out.push_str("\n• ");
+                        }
+                    }
+                    "p" | "div" | "section" | "article" | "blockquote" | "tr" | "hr" | "ul"
+                    | "ol" | "header" | "footer" => {
+                        flush_heading(&mut heading, &mut out);
+                        out.push('\n');
+                    }
+                    _ => {}
+                }
+
+                i = end + 1;
+                continue;
+            }
+        }
+
+        if skip_until_tag.is_some() {
+            i += 1;
+            continue;
+        }
+
+        if strip_bbcode
+            && ch == '['
+            && i + 1 < len
+            && (chars[i + 1].is_ascii_alphabetic() || matches!(chars[i + 1], '/' | '*'))
+        {
+            let mut j = i + 2;
+            let mut found_end = None;
+            let limit = (i + 256).min(len);
+            while j < limit {
+                if chars[j] == ']' {
+                    found_end = Some(j);
+                    break;
+                }
+                if chars[j] == '[' || chars[j] == '\n' {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found_end {
+                i = end + 1;
+                continue;
+            }
+        }
+
+        if let Some((_, ref mut buf)) = heading {
+            buf.push(ch);
+        } else {
+            out.push(ch);
+        }
+        i += 1;
+    }
+
+    flush_heading(&mut heading, &mut out);
+    out
+}
+
 pub fn clean_rich_text(
     raw: &str,
     max_chars: usize,
@@ -189,32 +453,18 @@ pub fn clean_rich_text(
             .replace("[list]", "\n")
             .replace("[/list]", "\n")
             .replace("[hr]", "\n")
-            .replace("[/hr]", "\n");
+            .replace("[/hr]", "\n")
+            .replace("[*]", "\n• ");
     }
 
-    let pre = pre
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("</p>", "\n\n")
-        .replace("</div>", "\n")
-        .replace("</li>", "\n")
-        .replace("<li>", "\n• ")
-        .replace("[*]", "\n• ")
-        .replace("&nbsp;", " ")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&#39;", "'")
-        .replace("&#10;", "\n");
-
-    let stripped = strip_markup(&pre, strip_bbcode)
+    let stripped = decode_html_entities(&render_html_to_text(&pre, strip_bbcode))
         .replace(ESCAPED_LBRACKET_SENTINEL, "[")
         .replace(ESCAPED_RBRACKET_SENTINEL, "]");
 
     let lines: Vec<String> = stripped
         .lines()
         .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty() && (!filter_boilerplate || !is_ui_boilerplate(l)))
+        .filter(|l| !l.is_empty() && l != "###" && (!filter_boilerplate || !is_ui_boilerplate(l)))
         .map(|l| {
             if let Some(rest) = l.strip_prefix("-- ") {
                 format!("  ◦ {rest}")
@@ -243,11 +493,11 @@ pub fn clean_rich_text(
 
     // Резервируем 2 символа под "\n…", чтобы итоговая строка строго укладывалась в max_chars
     let line_budget = max_chars.saturating_sub(2);
-    let mut cut = String::new();
+    let mut kept: Vec<&str> = Vec::new();
     let mut cut_chars = 0usize;
     for line in &lines {
         let line_len = line.chars().count();
-        let next_len = if cut.is_empty() {
+        let next_len = if kept.is_empty() {
             line_len
         } else {
             cut_chars + 1 + line_len
@@ -255,16 +505,22 @@ pub fn clean_rich_text(
         if next_len > line_budget {
             break;
         }
-        if !cut.is_empty() {
-            cut.push('\n');
+        if !kept.is_empty() {
             cut_chars += 1;
         }
-        cut.push_str(line);
+        kept.push(line.as_str());
         cut_chars += line_len;
     }
 
-    if !cut.is_empty() {
-        format!("{cut}\n…")
+    // Не оставляем висячий заголовок раздела в самом конце обрезанного текста
+    while kept.last().is_some_and(|l| {
+        l.starts_with("### ") || (l.starts_with("**") && l.ends_with("**") && l.len() > 4)
+    }) {
+        kept.pop();
+    }
+
+    if !kept.is_empty() {
+        format!("{}\n…", kept.join("\n"))
     } else {
         let truncated: String = joined.chars().take(max_chars - 1).collect();
         let trimmed = truncated
@@ -463,6 +719,7 @@ fn decode_html_entities(input: &str) -> String {
         .replace("&ldquo;", "\"")
         .replace("&rdquo;", "\"")
         .replace("&#39;", "'")
+        .replace("&#x27;", "'")
         .replace("&rsquo;", "'")
         .replace("&lsquo;", "'")
         .replace("&ndash;", "-")
@@ -908,8 +1165,36 @@ mod tests {
         assert!(is_ui_boilerplate(
             "Не помните своё имя пользователя или пароль?"
         ));
+        assert!(is_ui_boilerplate("ПОГАСИТЬ КОД"));
+        assert!(is_ui_boilerplate("Redeem Code ↗"));
         assert!(!is_ui_boilerplate(
             "Happy holidays, gamers! Welcome to the final patch of 2026!"
         ));
+    }
+
+    #[test]
+    fn clean_rich_text_separates_headings_and_strips_cta_buttons() {
+        let html = r#"
+            <h2>ТРЕЙЛЕР &quot;OPERATION NIGHTFALL&quot; // СМОТРИТЕ И ПОЛУЧАЙТЕ НАГРАДЫ</h2><p>Смотрите официальный трейлер &quot;OPERATION NIGHTFALL&quot; &ndash; 24-минутного анимационного короткометражного фильма VALORANT.</p>
+            <h3>ПОЛУЧИТЕ КАРТОЧКУ ИГРОКА &quot;НОЧНАЯ ПОЕЗДКА&quot;</h3><p>Ваш код: CC-NEVER-SLEEP-AGAIN</p>
+            <p><a href="https://shop.riotgames.com/redeem">ПОГАСИТЬ КОД</a></p>
+            <button>ИГРАТЬ БЕСПЛАТНО</button>
+        "#;
+
+        let cleaned = clean_rich_text(html, 900, false, true);
+        assert!(
+            cleaned.contains(
+                "### ТРЕЙЛЕР \"OPERATION NIGHTFALL\" // СМОТРИТЕ И ПОЛУЧАЙТЕ НАГРАДЫ\nСмотрите официальный трейлер"
+            ),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.contains(
+                "### ПОЛУЧИТЕ КАРТОЧКУ ИГРОКА \"НОЧНАЯ ПОЕЗДКА\"\nВаш код: CC-NEVER-SLEEP-AGAIN"
+            ),
+            "{cleaned}"
+        );
+        assert!(!cleaned.contains("ПОГАСИТЬ КОД"), "{cleaned}");
+        assert!(!cleaned.contains("ИГРАТЬ БЕСПЛАТНО"), "{cleaned}");
     }
 }

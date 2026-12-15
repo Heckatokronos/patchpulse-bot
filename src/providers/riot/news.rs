@@ -174,19 +174,69 @@ fn extract_articles(val: &Value, game: Game, base_origin: &str, out: &mut Vec<Ne
     }
 }
 
+fn is_non_article_key(key: &str) -> bool {
+    matches!(
+        key,
+        "header"
+            | "footer"
+            | "navigation"
+            | "nav"
+            | "cookie"
+            | "cookies"
+            | "modal"
+            | "modals"
+            | "relatedArticles"
+            | "relatedContent"
+            | "moreNews"
+            | "recommendedArticles"
+            | "socialLinks"
+            | "cta"
+            | "action"
+            | "actions"
+            | "button"
+            | "buttons"
+    )
+}
+
+fn is_non_article_blade(map: &serde_json::Map<String, Value>) -> bool {
+    for field in ["type", "__typename", "fragmentName"] {
+        if let Some(raw) = map.get(field).and_then(|v| v.as_str()) {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("footer")
+                || lower.contains("navigation")
+                || lower.contains("cookie")
+                || lower.contains("related")
+                || lower.contains("signin")
+                || lower.contains("login")
+                || lower.contains("modal")
+                || lower.contains("social")
+                || lower.ends_with("cta")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn collect_body_html(val: &Value, out: &mut Vec<String>) {
     if out.iter().map(|s| s.len()).sum::<usize>() > 8000 {
         return;
     }
     match val {
         Value::Object(map) => {
+            if is_non_article_blade(map) {
+                return;
+            }
             if let Some(body) = map.get("body").and_then(|v| v.as_str()) {
                 if (body.contains("<p") || body.contains("<li")) && !is_ui_boilerplate(body) {
                     out.push(body.to_string());
                 }
             }
-            for v in map.values() {
-                collect_body_html(v, out);
+            for (k, v) in map {
+                if !is_non_article_key(k) {
+                    collect_body_html(v, out);
+                }
             }
         }
         Value::Array(arr) => {
@@ -325,5 +375,38 @@ mod tests {
             .as_deref(),
             Some("26.24")
         );
+    }
+
+    #[test]
+    fn collect_body_html_skips_footer_related_and_cta_blades() {
+        let data = serde_json::json!({
+            "props": {
+                "pageProps": {
+                    "page": {
+                        "blades": [
+                            {
+                                "type": "articleRichText",
+                                "body": "<h2>Patch 10.04</h2><p>Agent balance tweaks.</p>"
+                            },
+                            {
+                                "type": "promoCta",
+                                "body": "<p>REDEEM CODE</p>"
+                            },
+                            {
+                                "type": "relatedArticles",
+                                "body": "<p>Other unrelated news</p>"
+                            }
+                        ]
+                    },
+                    "footer": {
+                        "body": "<p>Riot Games footer text</p>"
+                    }
+                }
+            }
+        });
+        let mut out = Vec::new();
+        collect_body_html(&data, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("Agent balance tweaks"));
     }
 }
