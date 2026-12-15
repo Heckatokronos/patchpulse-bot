@@ -1,8 +1,8 @@
-# PatchPulse Bot `v0.6.0`
+# PatchPulse Bot `v0.7.0`
 
 [English](README.md) | **Русский**
 
-Высокопроизводительный Discord-бот на Rust для мониторинга официальных обновлений **League of Legends**, **Deadlock** и **Counter-Strike 2**, автоматизации турниров **Clash** и сбора состава, а также потоковой голосовой озвучки (TTS) с минимальной задержкой.
+Высокопроизводительный Discord-бот на Rust для мониторинга официальных обновлений по **6 играм** (**League of Legends**, **VALORANT**, **Overwatch 2**, **Deadlock**, **Counter-Strike 2** и **Dota 2**), автоматизации турниров **Clash** и сбора состава, а также потоковой голосовой озвучки (TTS) с минимальной задержкой.
 
 - **Сайт:** [slatejournal.xyz](https://slatejournal.xyz)
 - **Добавить бота:** [Установить PatchPulse на свой Discord-сервер](https://discord.com/oauth2/authorize?client_id=1280789390100005015)
@@ -12,9 +12,13 @@
 ## Возможности
 
 ### Игровой мониторинг и карточки Discord
-- **Новости и патчноуты LoL, Deadlock и CS2:** регулярный опрос официальных лент Riot Games, форума Deadlock (RSS) и Steam News API. Патчноуты Steam автоматически форматируются с заголовками разделов и группировкой подряд идущих правок одного героя или карты.
+- **6 поддерживаемых игр (без лишних API-ключей):**
+  - **League of Legends и VALORANT:** официальные новости Riot Games (`en-us` / `ru-ru`) через общий парсер Next.js CMS с RAM-кэшем статей.
+  - **Overwatch 2:** двойной источник — официальные патчноуты Blizzard (`overwatch.blizzard.com/{locale}/news/patch-notes/`) + Steam Community Announcements (`appid=2357570`).
+  - **Deadlock:** двойной источник — RSS форума разработчиков + Steam News API (`appid=1422450`).
+  - **Counter-Strike 2 и Dota 2:** единый клиент Steam News API (`appid=730` и `appid=570`) с форматированием разделов и группировкой подряд идущих правок одного героя или карты.
 - **Интерактивные карточки Components v2:** компактные карточки с обложкой, приватным окном «Подробнее» для длинных списков изменений, ссылкой на оригинал, кнопкой «Обновить» в `/status` и `/health`, а также опциональными авто-ветками обсуждения.
-- **Локализация под каждый сервер (EN / RU):** по умолчанию бот работает на **английском** (`en-us` / `en_US`). Администратор может в один клик переключить сервер на **русский** (`ru-ru` / `ru_RU`) через `/language` или `/setup` — динамически переключаются ответы бота, лента новостей LoL, переводы статуса Riot и названия чемпионов из Data Dragon.
+- **Локализация под каждый сервер (EN / RU):** по умолчанию бот работает на **английском** (`en-us` / `en_US`). Администратор может в один клик переключить сервер на **русский** (`ru-ru` / `ru_RU`) через `/language` или `/setup` — динамически переключаются ответы бота, тексты ошибок, ленты новостей LoL / VALORANT / Overwatch 2, переводы статуса Riot и названия чемпионов из Data Dragon.
 - **Турниры Clash и сбор состава:** идемпотентное создание, перенос и удаление событий Discord Scheduled Events, напоминания перед стартом и интерактивные карточки `/clash_lfg` по 5 ролям, сохраняющиеся после перезапуска бота.
 - **Статус серверов и ротация чемпионов LoL:** проверка инцидентов и техработ (`/status`), еженедельная бесплатная ротация для всех и для новичков (`/rotation`), а также ротация статуса бота (Rich Presence) с актуальными версиями патчей.
 
@@ -25,17 +29,18 @@
 
 ### Опциональный read-only Web API
 - Слушает строго loopback (`127.0.0.1` / `::1`), принимает только `GET`, проверяет заголовок `X-Internal-Token` в постоянном времени.
-- Отдаёт `/api/v1/public/health` и `/api/v1/public/overview?locale=en|ru` с публичным снимком (аптайм, число серверов, последние новости, статус, ротация, расписание Clash) — без Discord ID, секретов и текстов TTS.
+- Отдаёт `/api/v1/public/health` и `/api/v1/public/overview?locale=en|ru` с публичным снимком (аптайм, число серверов, новости всех 6 игр, статус, ротация, расписание Clash) — без Discord ID, секретов и текстов TTS.
 
 ---
 
-## Команды бота
+## Команды бота (13)
 
 | Команда | Доступ | Описание |
 |---|---|---|
-| `/setup` | Админ | Настройка каналов LoL, Deadlock, CS2, войса Clash, ролей пинга, доступа к TTS, авто-веток, фильтра новостей LoL и языка сервера |
-| `/language` | Админ | Переключение языка сервера (`English` / `Русский`) для ответов бота и данных Riot API |
-| `/news` | Админ | Принудительная проверка или перевыгрузка последних новостей по выбранной игре (с опциональным сбросом кэша) |
+| `/setup` | Админ | Общие настройки сервера: роли для пинга (`patch`, `clash`), доступ к TTS, авто-ветки под патчами и язык сервера |
+| `/game` | Админ | Привязка каналов по играм: `/game lol` (+ войс Clash и фильтр LoL), `/game valorant`, `/game overwatch`, `/game deadlock`, `/game cs2`, `/game dota2` и `/game list` |
+| `/language` | Админ | Переключение языка сервера (`English` / `Русский`) для интерфейса бота, ошибок и локализованных лент новостей |
+| `/news` | Админ | Принудительная проверка или перевыгрузка последних новостей по всем играм или по одной игре (с опциональным сбросом кэша) |
 | `/health` | Админ | Приватная диагностика: аптайм, статус Riot API Key, источники Deadlock, RAM-кэш и размер `state.json` |
 | `/status` | Всем | Живой статус серверов League of Legends с кнопкой «Обновить» и ссылкой на Riot Status |
 | `/rotation` | Всем | Бесплатная ротация чемпионов недели в LoL (основной пул и пул для новичков) |
@@ -55,7 +60,7 @@
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `DISCORD_TOKEN` | *(обязательно)* | Токен Discord-бота |
-| `RIOT_API_KEY` | *(обязательно)* | Ключ Riot Games Developer API |
+| `RIOT_API_KEY` | *(обязательно)* | Ключ Riot Games Developer API (для `/status`, `/clash` и `/rotation` в LoL) |
 | `RIOT_PLATFORM` | `ru` | Регион платформы Riot (`ru`, `euw1`, `na1` и др.) |
 | `RIOT_NEWS_LOCALE` | `en-us` | Резервная локаль новостей (`en-us`, `ru-ru`; на серверах переопределяется через `/language`) |
 | `STATE_PATH` | `state.json` | Путь к файлу хранения настроек серверов, LFG-карточек и голосов |
@@ -90,6 +95,6 @@
 
 ## Правовая информация
 
-PatchPulse Bot isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
+PatchPulse Bot isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, League of Legends, and VALORANT are trademarks or registered trademarks of Riot Games, Inc.
 
-Steam, Deadlock, and Counter-Strike 2 are trademarks or registered trademarks of Valve Corporation. PatchPulse Bot is an independent community project and is not affiliated with Valve Corporation or Discord Inc.
+Overwatch is a trademark or registered trademark of Blizzard Entertainment, Inc. Steam, Deadlock, Counter-Strike 2, and Dota 2 are trademarks or registered trademarks of Valve Corporation. PatchPulse Bot is an independent community project and is not affiliated with Riot Games, Blizzard Entertainment, Valve Corporation, or Discord Inc.
