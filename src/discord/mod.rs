@@ -7,11 +7,7 @@ pub mod tts;
 use crate::config::Config;
 use crate::error::BotError;
 use crate::models::BotMetrics;
-use crate::providers::cs2::Cs2Client;
-use crate::providers::deadlock::DeadlockClient;
-use crate::providers::dota2::Dota2Client;
-use crate::providers::overwatch::OverwatchClient;
-use crate::providers::riot::RiotClient;
+use crate::providers::NewsProviders;
 use crate::storage::{BotLocale, StateStore};
 use interactions::InteractionStore;
 use publisher::NewsDeliveryGate;
@@ -28,11 +24,7 @@ use tts::VoiceTracker;
 
 pub struct AppState {
     pub cfg: Arc<Config>,
-    pub riot: Arc<RiotClient>,
-    pub deadlock: Arc<DeadlockClient>,
-    pub cs2: Arc<Cs2Client>,
-    pub dota2: Arc<Dota2Client>,
-    pub overwatch: Arc<OverwatchClient>,
+    pub providers: Arc<NewsProviders>,
     pub store: Arc<StateStore>,
     pub interactions: Arc<InteractionStore>,
     pub delivery_gate: Arc<NewsDeliveryGate>,
@@ -53,7 +45,7 @@ pub async fn resolve_ctx_locale(ctx: Context<'_>) -> BotLocale {
 
 pub struct ComponentHandler {
     pub cfg: Arc<Config>,
-    pub riot: Arc<RiotClient>,
+    pub providers: Arc<NewsProviders>,
     pub store: Arc<StateStore>,
     pub interactions: Arc<InteractionStore>,
     pub metrics: Arc<BotMetrics>,
@@ -190,7 +182,7 @@ impl EventHandler for ComponentHandler {
                 &ctx,
                 &comp,
                 &self.interactions,
-                &self.riot,
+                &self.providers.riot,
                 &self.store,
                 &self.metrics,
             )
@@ -209,10 +201,11 @@ async fn on_framework_error(err: poise::FrameworkError<'_, AppState, BotError>) 
                 "Ошибка выполнения команды /{}: {error}",
                 ctx.command().qualified_name
             );
+            let locale = resolve_ctx_locale(ctx).await;
             let _ = ctx
                 .send(
                     poise::CreateReply::default()
-                        .content(format!("❌ {error}"))
+                        .content(format!("❌ {}", error.user_message(locale)))
                         .ephemeral(true),
                 )
                 .await;

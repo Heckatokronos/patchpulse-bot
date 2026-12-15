@@ -102,18 +102,14 @@ struct LocalizedSnapshot {
     status_alerts: Vec<PublicStatusAlert>,
     status_updated_at: Option<i64>,
     rotation: Option<PublicRotation>,
-    lol_news: Vec<PublicArticle>,
-    overwatch_news: Vec<PublicArticle>,
-    valorant_news: Vec<PublicArticle>,
+    news_by_game: HashMap<Game, Vec<PublicArticle>>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct SnapshotInner {
     by_locale: HashMap<BotLocale, LocalizedSnapshot>,
     clash: Vec<PublicClashEvent>,
-    deadlock_news: Vec<PublicArticle>,
-    cs2_news: Vec<PublicArticle>,
-    dota2_news: Vec<PublicArticle>,
+    global_news: HashMap<Game, Vec<PublicArticle>>,
 }
 
 /// Потокобезопасный публичный кэш только-для-чтения для локального API сайта.
@@ -187,60 +183,33 @@ impl PublicSnapshot {
         }
     }
 
-    pub fn set_lol_news_for_locale(&self, locale: BotLocale, articles: &[NewsArticle]) {
+    pub fn set_news_for_locale(&self, locale: BotLocale, game: Game, articles: &[NewsArticle]) {
         if let Ok(mut g) = self.inner.write() {
             let mapped: Vec<PublicArticle> = articles
                 .iter()
                 .take(MAX_PUBLIC_ARTICLES_PER_GAME)
                 .map(PublicArticle::from)
                 .collect();
-            g.by_locale.entry(locale).or_default().lol_news = mapped;
-        }
-    }
-
-    pub fn set_overwatch_news_for_locale(&self, locale: BotLocale, articles: &[NewsArticle]) {
-        if let Ok(mut g) = self.inner.write() {
-            let mapped: Vec<PublicArticle> = articles
-                .iter()
-                .take(MAX_PUBLIC_ARTICLES_PER_GAME)
-                .map(PublicArticle::from)
-                .collect();
-            g.by_locale.entry(locale).or_default().overwatch_news = mapped;
-        }
-    }
-
-    pub fn set_valorant_news_for_locale(&self, locale: BotLocale, articles: &[NewsArticle]) {
-        if let Ok(mut g) = self.inner.write() {
-            let mapped: Vec<PublicArticle> = articles
-                .iter()
-                .take(MAX_PUBLIC_ARTICLES_PER_GAME)
-                .map(PublicArticle::from)
-                .collect();
-            g.by_locale.entry(locale).or_default().valorant_news = mapped;
+            g.by_locale
+                .entry(locale)
+                .or_default()
+                .news_by_game
+                .insert(game, mapped);
         }
     }
 
     pub fn set_news(&self, game: Game, articles: &[NewsArticle]) {
+        if game.meta().is_localized {
+            self.set_news_for_locale(BotLocale::En, game, articles);
+            return;
+        }
         if let Ok(mut g) = self.inner.write() {
             let mapped: Vec<PublicArticle> = articles
                 .iter()
                 .take(MAX_PUBLIC_ARTICLES_PER_GAME)
                 .map(PublicArticle::from)
                 .collect();
-            match game {
-                Game::LeagueOfLegends => {
-                    g.by_locale.entry(BotLocale::En).or_default().lol_news = mapped;
-                }
-                Game::Deadlock => g.deadlock_news = mapped,
-                Game::CounterStrike2 => g.cs2_news = mapped,
-                Game::Dota2 => g.dota2_news = mapped,
-                Game::Overwatch2 => {
-                    g.by_locale.entry(BotLocale::En).or_default().overwatch_news = mapped;
-                }
-                Game::Valorant => {
-                    g.by_locale.entry(BotLocale::En).or_default().valorant_news = mapped;
-                }
-            }
+            g.global_news.insert(game, mapped);
         }
     }
 
@@ -261,35 +230,36 @@ impl PublicSnapshot {
             .or_else(|| snap.by_locale.get(&fallback_loc))
             .cloned()
             .unwrap_or_default();
-        let lol_news = if !loc_data.lol_news.is_empty() {
-            loc_data.lol_news
-        } else {
-            snap.by_locale
-                .get(&fallback_loc)
-                .map(|s| s.lol_news.clone())
-                .unwrap_or_default()
-        };
-        let overwatch_news = if !loc_data.overwatch_news.is_empty() {
-            loc_data.overwatch_news
-        } else {
-            snap.by_locale
-                .get(&fallback_loc)
-                .map(|s| s.overwatch_news.clone())
-                .unwrap_or_default()
-        };
-        let valorant_news = if !loc_data.valorant_news.is_empty() {
-            loc_data.valorant_news
-        } else {
-            snap.by_locale
-                .get(&fallback_loc)
-                .map(|s| s.valorant_news.clone())
-                .unwrap_or_default()
-        };
         let rotation = loc_data.rotation.or_else(|| {
             snap.by_locale
                 .get(&fallback_loc)
                 .and_then(|s| s.rotation.clone())
         });
+
+        let mut news_map = serde_json::Map::new();
+        for game in Game::ALL {
+            let list = if game.meta().is_localized {
+                let primary = loc_data
+                    .news_by_game
+                    .get(&game)
+                    .filter(|v| !v.is_empty())
+                    .cloned();
+                primary
+                    .or_else(|| {
+                        snap.by_locale
+                            .get(&fallback_loc)
+                            .and_then(|s| s.news_by_game.get(&game))
+                            .cloned()
+                    })
+                    .unwrap_or_default()
+            } else {
+                snap.global_news.get(&game).cloned().unwrap_or_default()
+            };
+            news_map.insert(
+                game.meta().key.to_string(),
+                serde_json::to_value(list).unwrap_or_else(|_| serde_json::Value::Array(vec![])),
+            );
+        }
 
         let guilds_count = metrics.presence.read().map(|p| p.guilds_count).unwrap_or(0);
         let last_poll_unix = metrics
@@ -320,14 +290,7 @@ impl PublicSnapshot {
             },
             "rotation": rotation,
             "clash": snap.clash,
-            "news": {
-                "lol": lol_news,
-                "deadlock": snap.deadlock_news,
-                "cs2": snap.cs2_news,
-                "dota2": snap.dota2_news,
-                "overwatch2": overwatch_news,
-                "valorant": valorant_news,
-            }
+            "news": news_map,
         });
 
         payload.to_string()
@@ -649,8 +612,9 @@ mod tests {
                 image_url: None,
             }],
         );
-        snap.set_lol_news_for_locale(
+        snap.set_news_for_locale(
             BotLocale::En,
+            Game::LeagueOfLegends,
             &[NewsArticle {
                 game: Game::LeagueOfLegends,
                 category: NewsCategory::PatchNotes,
@@ -661,8 +625,9 @@ mod tests {
                 image_url: None,
             }],
         );
-        snap.set_lol_news_for_locale(
+        snap.set_news_for_locale(
             BotLocale::Ru,
+            Game::LeagueOfLegends,
             &[NewsArticle {
                 game: Game::LeagueOfLegends,
                 category: NewsCategory::PatchNotes,
@@ -685,8 +650,9 @@ mod tests {
                 image_url: None,
             }],
         );
-        snap.set_overwatch_news_for_locale(
+        snap.set_news_for_locale(
             BotLocale::En,
+            Game::Overwatch2,
             &[NewsArticle {
                 game: Game::Overwatch2,
                 category: NewsCategory::PatchNotes,
@@ -698,8 +664,9 @@ mod tests {
                 image_url: None,
             }],
         );
-        snap.set_valorant_news_for_locale(
+        snap.set_news_for_locale(
             BotLocale::En,
+            Game::Valorant,
             &[NewsArticle {
                 game: Game::Valorant,
                 category: NewsCategory::PatchNotes,

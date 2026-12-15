@@ -19,14 +19,7 @@ const MAX_CLASH_PHASE_ENTRIES: usize = 64;
 const MAX_PERSISTED_LFG_CARDS: usize = 30;
 
 pub fn game_storage_key(game: Game) -> &'static str {
-    match game {
-        Game::LeagueOfLegends => "lol",
-        Game::Deadlock => "deadlock",
-        Game::CounterStrike2 => "cs2",
-        Game::Dota2 => "dota2",
-        Game::Overwatch2 => "overwatch2",
-        Game::Valorant => "valorant",
-    }
+    game.meta().key
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -199,6 +192,30 @@ pub struct GuildSettings {
     pub reminded_clash_phases: BoundedHistory<i64>,
     #[serde(default)]
     pub clash_phases: HashMap<i64, ClashPhaseState>,
+}
+
+impl GuildSettings {
+    pub fn channel_for(&self, game: Game) -> Option<ChannelId> {
+        match game {
+            Game::LeagueOfLegends => self.lol_channel,
+            Game::Valorant => self.valorant_channel,
+            Game::Overwatch2 => self.overwatch_channel,
+            Game::Deadlock => self.deadlock_channel,
+            Game::CounterStrike2 => self.cs2_channel,
+            Game::Dota2 => self.dota2_channel,
+        }
+    }
+
+    pub fn set_channel(&mut self, game: Game, channel: Option<ChannelId>) {
+        match game {
+            Game::LeagueOfLegends => self.lol_channel = channel,
+            Game::Valorant => self.valorant_channel = channel,
+            Game::Overwatch2 => self.overwatch_channel = channel,
+            Game::Deadlock => self.deadlock_channel = channel,
+            Game::CounterStrike2 => self.cs2_channel = channel,
+            Game::Dota2 => self.dota2_channel = channel,
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

@@ -1,16 +1,120 @@
 use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Game {
     LeagueOfLegends,
+    Valorant,
+    Overwatch2,
     Deadlock,
     CounterStrike2,
     Dota2,
-    Overwatch2,
-    Valorant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GameMeta {
+    pub key: &'static str,
+    pub display_name: &'static str,
+    pub short_name: &'static str,
+    pub card_label: &'static str,
+    pub embed_color: u32,
+    pub presence_emoji: &'static str,
+    pub is_localized: bool,
+    pub steam_app_id: Option<u32>,
+    pub url_hints: &'static [&'static str],
+}
+
+impl Game {
+    pub const ALL: [Self; 6] = [
+        Self::LeagueOfLegends,
+        Self::Valorant,
+        Self::Overwatch2,
+        Self::Deadlock,
+        Self::CounterStrike2,
+        Self::Dota2,
+    ];
+
+    pub const fn meta(self) -> GameMeta {
+        match self {
+            Self::LeagueOfLegends => GameMeta {
+                key: "lol",
+                display_name: "League of Legends",
+                short_name: "LoL",
+                card_label: "League of Legends",
+                embed_color: 0xC89B3C,
+                presence_emoji: "📘",
+                is_localized: true,
+                steam_app_id: None,
+                url_hints: &["leagueoflegends.com"],
+            },
+            Self::Valorant => GameMeta {
+                key: "valorant",
+                display_name: "VALORANT",
+                short_name: "VALORANT",
+                card_label: "VALORANT • Riot Games",
+                embed_color: 0xFF4655,
+                presence_emoji: "🎯",
+                is_localized: true,
+                steam_app_id: None,
+                url_hints: &["playvalorant.com", "valorantesports.com"],
+            },
+            Self::Overwatch2 => GameMeta {
+                key: "overwatch2",
+                display_name: "Overwatch 2",
+                short_name: "OW2",
+                card_label: "Overwatch 2 • Blizzard",
+                embed_color: 0xF99E1A,
+                presence_emoji: "🧡",
+                is_localized: true,
+                steam_app_id: Some(2357570),
+                url_hints: &["overwatch.blizzard.com", "/2357570", "overwatch"],
+            },
+            Self::Deadlock => GameMeta {
+                key: "deadlock",
+                display_name: "Deadlock",
+                short_name: "Deadlock",
+                card_label: "Deadlock • Valve",
+                embed_color: 0xE05A2B,
+                presence_emoji: "🔮",
+                is_localized: false,
+                steam_app_id: Some(1422450),
+                url_hints: &["playdeadlock.com", "/1422450", "deadlock"],
+            },
+            Self::CounterStrike2 => GameMeta {
+                key: "cs2",
+                display_name: "Counter-Strike 2",
+                short_name: "CS2",
+                card_label: "Counter-Strike 2 • Valve",
+                embed_color: 0xDE9B35,
+                presence_emoji: "🔫",
+                is_localized: false,
+                steam_app_id: Some(730),
+                url_hints: &["/730", "counter-strike", "counterstrike"],
+            },
+            Self::Dota2 => GameMeta {
+                key: "dota2",
+                display_name: "Dota 2",
+                short_name: "Dota 2",
+                card_label: "Dota 2 • Valve",
+                embed_color: 0xC23C2A,
+                presence_emoji: "🛡️",
+                is_localized: false,
+                steam_app_id: Some(570),
+                url_hints: &["/570", "dota2", "dota-2"],
+            },
+        }
+    }
+
+    pub fn url_matches(self, url: &str) -> bool {
+        let lower = url.to_ascii_lowercase();
+        self.meta()
+            .url_hints
+            .iter()
+            .any(|hint| lower.contains(hint))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,19 +206,10 @@ pub struct ChampionRotation {
 
 #[derive(Debug, Clone, Default)]
 pub struct PresenceSnapshot {
-    pub lol_patch: Option<String>,
-    pub cs2_patch: Option<String>,
-    pub deadlock_patch: Option<String>,
-    pub dota2_patch: Option<String>,
-    pub valorant_patch: Option<String>,
+    pub patches: HashMap<Game, String>,
+    pub latest: HashMap<Game, String>,
     pub lol_status: Option<String>,
     pub clash_status: Option<String>,
-    pub lol_latest: Option<String>,
-    pub deadlock_latest: Option<String>,
-    pub cs2_latest: Option<String>,
-    pub dota2_latest: Option<String>,
-    pub overwatch_latest: Option<String>,
-    pub valorant_latest: Option<String>,
     pub guilds_count: usize,
 }
 
@@ -126,20 +221,10 @@ impl PresenceSnapshot {
             "⚔️ Clash LFG • /clash_lfg".to_string(),
         ];
 
-        if let Some(p) = &self.lol_patch {
-            pool.push(p.clone());
-        }
-        if let Some(p) = &self.valorant_patch {
-            pool.push(p.clone());
-        }
-        if let Some(p) = &self.cs2_patch {
-            pool.push(p.clone());
-        }
-        if let Some(p) = &self.deadlock_patch {
-            pool.push(p.clone());
-        }
-        if let Some(p) = &self.dota2_patch {
-            pool.push(p.clone());
+        for game in Game::ALL {
+            if let Some(p) = self.patches.get(&game) {
+                pool.push(p.clone());
+            }
         }
         if self.guilds_count > 0 {
             pool.push(format!("📡 Servers: {} • /setup", self.guilds_count));
@@ -150,23 +235,10 @@ impl PresenceSnapshot {
         if let Some(s) = &self.clash_status {
             pool.push(s.clone());
         }
-        if let Some(s) = &self.lol_latest {
-            pool.push(s.clone());
-        }
-        if let Some(s) = &self.valorant_latest {
-            pool.push(s.clone());
-        }
-        if let Some(s) = &self.overwatch_latest {
-            pool.push(s.clone());
-        }
-        if let Some(s) = &self.deadlock_latest {
-            pool.push(s.clone());
-        }
-        if let Some(s) = &self.cs2_latest {
-            pool.push(s.clone());
-        }
-        if let Some(s) = &self.dota2_latest {
-            pool.push(s.clone());
+        for game in Game::ALL {
+            if let Some(s) = self.latest.get(&game) {
+                pool.push(s.clone());
+            }
         }
 
         pool

@@ -507,20 +507,10 @@ impl<'a> DiscordPublisher<'a> {
         article: &NewsArticle,
         interactions: &InteractionStore,
     ) -> Result<()> {
-        let (target_channel, color, game_label) = match article.game {
-            Game::LeagueOfLegends => (settings.lol_channel, 0xC89B3C, "League of Legends"),
-            Game::Deadlock => (settings.deadlock_channel, 0xE05A2B, "Deadlock • Valve"),
-            Game::CounterStrike2 => (settings.cs2_channel, 0xDE9B35, "Counter-Strike 2 • Valve"),
-            Game::Dota2 => (settings.dota2_channel, 0xC23C2A, "Dota 2 • Valve"),
-            Game::Overwatch2 => (
-                settings.overwatch_channel,
-                0xF99E1A,
-                "Overwatch 2 • Blizzard",
-            ),
-            Game::Valorant => (settings.valorant_channel, 0xFF4655, "VALORANT • Riot Games"),
-        };
-
-        let Some(channel) = target_channel else {
+        let meta = article.game.meta();
+        let color = meta.embed_color;
+        let game_label = meta.card_label;
+        let Some(channel) = settings.channel_for(article.game) else {
             return Ok(());
         };
 
@@ -676,15 +666,7 @@ impl<'a> DiscordPublisher<'a> {
                 break;
             };
 
-            let target_channel = match article.game {
-                Game::LeagueOfLegends => settings.lol_channel,
-                Game::Deadlock => settings.deadlock_channel,
-                Game::CounterStrike2 => settings.cs2_channel,
-                Game::Dota2 => settings.dota2_channel,
-                Game::Overwatch2 => settings.overwatch_channel,
-                Game::Valorant => settings.valorant_channel,
-            };
-            if target_channel.is_none() {
+            if settings.channel_for(article.game).is_none() {
                 continue;
             }
 

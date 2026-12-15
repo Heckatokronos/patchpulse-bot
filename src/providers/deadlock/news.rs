@@ -1,33 +1,13 @@
 use super::DeadlockClient;
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
-use crate::providers::text::{extract_steam_news_content, format_steam_news_text};
+use crate::providers::http::merge_and_limit_articles;
+use crate::providers::text::format_steam_news_text;
 use chrono::DateTime;
-use serde::Deserialize;
 use tracing::warn;
 
 const DEADLOCK_APP_ID: u32 = 1422450;
 const FORUM_CHANGELOG_RSS: &str = "https://forums.playdeadlock.com/forums/changelog.6/index.rss";
-
-#[derive(Deserialize)]
-struct SteamNewsResponse {
-    appnews: SteamAppNews,
-}
-
-#[derive(Deserialize)]
-struct SteamAppNews {
-    newsitems: Vec<SteamNewsItem>,
-}
-
-#[derive(Deserialize)]
-struct SteamNewsItem {
-    title: String,
-    url: String,
-    contents: String,
-    feedname: String,
-    #[serde(default)]
-    date: i64,
-}
 
 #[derive(Debug, Clone)]
 pub struct DeadlockFetchReport {
@@ -42,8 +22,11 @@ impl DeadlockClient {
     }
 
     pub async fn fetch_latest_news_detailed(&self, limit: usize) -> Result<DeadlockFetchReport> {
-        let (forum_res, steam_res) =
-            tokio::join!(self.fetch_forum_rss(limit), self.fetch_steam_news(limit),);
+        let (forum_res, steam_res) = tokio::join!(
+            self.fetch_forum_rss(limit),
+            self.steam
+                .fetch_app_news_dated(Game::Deadlock, DEADLOCK_APP_ID, limit),
+        );
 
         let mut dated_articles: Vec<(i64, NewsArticle)> = Vec::new();
         let mut forum_err = None;
@@ -91,40 +74,8 @@ impl DeadlockClient {
     }
 
     async fn fetch_forum_rss(&self, limit: usize) -> Result<Vec<(i64, NewsArticle)>> {
-        let xml = self.get_text_with_retry(FORUM_CHANGELOG_RSS).await?;
+        let xml = self.http.get_text_with_retry(FORUM_CHANGELOG_RSS).await?;
         parse_forum_rss(&xml, limit)
-    }
-
-    async fn fetch_steam_news(&self, limit: usize) -> Result<Vec<(i64, NewsArticle)>> {
-        let url = format!(
-            "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={DEADLOCK_APP_ID}&count={limit}&maxlength=0&feeds=steam_community_announcements"
-        );
-        let raw = self.get_text_with_retry(&url).await?;
-        let resp: SteamNewsResponse = serde_json::from_str(&raw)?;
-
-        let out = resp
-            .appnews
-            .newsitems
-            .into_iter()
-            .filter(|i| i.feedname == "steam_community_announcements")
-            .map(|i| {
-                let (cleaned_body, image_url) = extract_steam_news_content(&i.contents);
-                (
-                    i.date,
-                    NewsArticle {
-                        game: Game::Deadlock,
-                        category: NewsCategory::from_title_and_url(&i.title, &i.url),
-                        url: i.url,
-                        title: i.title,
-                        description: format_steam_news_text(&cleaned_body, 1400),
-                        full_description: format_steam_news_text(&cleaned_body, 3300),
-                        image_url,
-                    },
-                )
-            })
-            .collect();
-
-        Ok(out)
     }
 }
 
@@ -165,18 +116,6 @@ fn parse_forum_rss(xml: &str, limit: usize) -> Result<Vec<(i64, NewsArticle)>> {
     }
 
     Ok(out)
-}
-
-fn merge_and_limit_articles(
-    mut dated_articles: Vec<(i64, NewsArticle)>,
-    limit: usize,
-) -> Vec<NewsArticle> {
-    dated_articles.sort_by_key(|a| std::cmp::Reverse(a.0));
-    dated_articles
-        .into_iter()
-        .take(limit)
-        .map(|(_, article)| article)
-        .collect()
 }
 
 fn child_text(node: roxmltree::Node, tag: &str) -> Option<String> {

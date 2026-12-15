@@ -3,23 +3,20 @@ pub mod news;
 pub mod rotation;
 pub mod status;
 
-use crate::config::{APP_USER_AGENT, HTTP_MAX_RETRIES, HTTP_TIMEOUT_SECS};
 use crate::error::{BotError, Result};
-use crate::providers::text::truncate_with_ellipsis;
+use crate::providers::http::SharedHttpClient;
 use crate::storage::BotLocale;
-use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::RwLock;
-use tokio::time::sleep;
 
 type ChampionNameCache = HashMap<&'static str, (Instant, HashMap<i32, String>)>;
 
 #[derive(Clone)]
 pub struct RiotClient {
-    pub(crate) http: reqwest::Client,
+    pub(crate) http: SharedHttpClient,
     pub(crate) api_key: String,
     pub(crate) platform: String,
     pub(crate) news_locale: String,
@@ -28,13 +25,12 @@ pub struct RiotClient {
 }
 
 impl RiotClient {
-    pub fn new(api_key: String, platform: String, news_locale: String) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(APP_USER_AGENT)
-            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .build()
-            .expect("Failed to build reqwest client");
-
+    pub fn new(
+        http: SharedHttpClient,
+        api_key: String,
+        platform: String,
+        news_locale: String,
+    ) -> Self {
         Self {
             http,
             api_key: api_key.trim().to_string(),
@@ -74,63 +70,14 @@ impl RiotClient {
         url: &str,
         with_api_key: bool,
     ) -> Result<String> {
-        let mut last_err = None;
-
-        for attempt in 0..HTTP_MAX_RETRIES {
-            let mut req = self.http.get(url);
-            if with_api_key {
-                req = req.header("X-Riot-Token", &self.api_key);
-            }
-
-            match req.send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body = resp.text().await?;
-                    if status.is_success() {
-                        return Ok(body);
-                    }
-                    if with_api_key
-                        && (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
-                    {
-                        return Err(BotError::RiotUnauthorized {
-                            status: status.as_u16(),
-                        });
-                    }
-                    if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-                        && attempt + 1 < HTTP_MAX_RETRIES
-                    {
-                        sleep(Duration::from_secs(1 << attempt)).await;
-                        continue;
-                    }
-                    return Err(BotError::Parse(format!(
-                        "HTTP {status} для {url}: {}",
-                        truncate_with_ellipsis(&body, 300)
-                    )));
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt + 1 < HTTP_MAX_RETRIES {
-                        sleep(Duration::from_secs(1 << attempt)).await;
-                    }
-                }
-            }
-        }
-
-        match last_err {
-            Some(e) => Err(BotError::Http(e)),
-            None => Err(BotError::Parse(format!(
-                "Исчерпаны попытки HTTP-запроса для {url}"
-            ))),
+        if with_api_key {
+            self.http.get_text_with_riot_key(url, &self.api_key).await
+        } else {
+            self.http.get_text_with_retry(url).await
         }
     }
 
     pub(crate) async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
-        let body = self.get_text_with_retry(url, true).await?;
-        serde_json::from_str::<T>(&body).map_err(|e| {
-            BotError::Parse(format!(
-                "Ошибка JSON ({e}) для {url}: {}",
-                truncate_with_ellipsis(&body, 300)
-            ))
-        })
+        self.http.get_json_with_riot_key(url, &self.api_key).await
     }
 }

@@ -64,7 +64,7 @@ pub async fn say(
             ctx.say(msg).await?;
         }
         Err(e) => {
-            ctx.say(format!("❌ {e}")).await?;
+            ctx.say(format!("❌ {}", e.user_message(locale))).await?;
         }
     }
     Ok(())

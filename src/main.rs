@@ -6,11 +6,7 @@ use patchpulse_bot::discord::tts::VoiceTracker;
 use patchpulse_bot::discord::{build_framework, AppState, ComponentHandler};
 use patchpulse_bot::error;
 use patchpulse_bot::models::BotMetrics;
-use patchpulse_bot::providers::cs2::Cs2Client;
-use patchpulse_bot::providers::deadlock::DeadlockClient;
-use patchpulse_bot::providers::dota2::Dota2Client;
-use patchpulse_bot::providers::overwatch::OverwatchClient;
-use patchpulse_bot::providers::riot::RiotClient;
+use patchpulse_bot::providers::NewsProviders;
 use patchpulse_bot::storage;
 use patchpulse_bot::worker;
 use serenity::all::{ClientBuilder, GatewayIntents};
@@ -23,6 +19,7 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() -> error::Result<()> {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -30,15 +27,11 @@ async fn main() -> error::Result<()> {
 
     let cfg = Arc::new(Config::from_env());
     let store = Arc::new(storage::StateStore::load(&cfg.state_path).await);
-    let riot = Arc::new(RiotClient::new(
+    let providers = Arc::new(NewsProviders::new(
         cfg.riot_api_key.clone(),
         cfg.riot_platform.clone(),
         cfg.news_locale.clone(),
     ));
-    let deadlock = Arc::new(DeadlockClient::new());
-    let cs2 = Arc::new(Cs2Client::new());
-    let dota2 = Arc::new(Dota2Client::new());
-    let overwatch = Arc::new(OverwatchClient::new());
     let interactions = Arc::new(InteractionStore::new());
     let delivery_gate = Arc::new(NewsDeliveryGate::new());
     let metrics = Arc::new(BotMetrics::new());
@@ -49,11 +42,7 @@ async fn main() -> error::Result<()> {
 
     let framework = build_framework(AppState {
         cfg: Arc::clone(&cfg),
-        riot: Arc::clone(&riot),
-        deadlock: Arc::clone(&deadlock),
-        cs2: Arc::clone(&cs2),
-        dota2: Arc::clone(&dota2),
-        overwatch: Arc::clone(&overwatch),
+        providers: Arc::clone(&providers),
         store: Arc::clone(&store),
         interactions: Arc::clone(&interactions),
         delivery_gate: Arc::clone(&delivery_gate),
@@ -70,7 +59,7 @@ async fn main() -> error::Result<()> {
         .framework(framework)
         .event_handler(ComponentHandler {
             cfg: Arc::clone(&cfg),
-            riot: Arc::clone(&riot),
+            providers: Arc::clone(&providers),
             store: Arc::clone(&store),
             interactions: Arc::clone(&interactions),
             metrics: Arc::clone(&metrics),
@@ -97,11 +86,7 @@ async fn main() -> error::Result<()> {
     let poller_handle = tokio::spawn(worker::run_background_poller(
         http,
         cfg,
-        riot,
-        deadlock,
-        cs2,
-        dota2,
-        overwatch,
+        providers,
         store,
         interactions,
         delivery_gate,

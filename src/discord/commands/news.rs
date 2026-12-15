@@ -26,31 +26,28 @@ pub enum NewsTarget {
     Dota2,
 }
 
-fn url_matches_target(url: &str, target: NewsTarget) -> bool {
-    let lower = url.to_ascii_lowercase();
-    match target {
-        NewsTarget::All => true,
-        NewsTarget::Lol => lower.contains("leagueoflegends.com"),
-        NewsTarget::Valorant => {
-            lower.contains("playvalorant.com") || lower.contains("valorantesports.com")
+impl NewsTarget {
+    fn as_game(self) -> Option<Game> {
+        match self {
+            Self::All => None,
+            Self::Lol => Some(Game::LeagueOfLegends),
+            Self::Valorant => Some(Game::Valorant),
+            Self::Overwatch2 => Some(Game::Overwatch2),
+            Self::Deadlock => Some(Game::Deadlock),
+            Self::Cs2 => Some(Game::CounterStrike2),
+            Self::Dota2 => Some(Game::Dota2),
         }
-        NewsTarget::Overwatch2 => {
-            lower.contains("overwatch.blizzard.com")
-                || lower.contains("/2357570")
-                || lower.contains("overwatch")
-        }
-        NewsTarget::Deadlock => {
-            lower.contains("playdeadlock.com")
-                || lower.contains("/1422450")
-                || lower.contains("deadlock")
-        }
-        NewsTarget::Cs2 => {
-            lower.contains("/730")
-                || lower.contains("counter-strike")
-                || lower.contains("counterstrike")
-        }
-        NewsTarget::Dota2 => {
-            lower.contains("/570") || lower.contains("dota2") || lower.contains("dota-2")
+    }
+
+    fn games(self) -> &'static [Game] {
+        match self {
+            Self::All => &Game::ALL,
+            Self::Lol => &[Game::LeagueOfLegends],
+            Self::Valorant => &[Game::Valorant],
+            Self::Overwatch2 => &[Game::Overwatch2],
+            Self::Deadlock => &[Game::Deadlock],
+            Self::Cs2 => &[Game::CounterStrike2],
+            Self::Dota2 => &[Game::Dota2],
         }
     }
 }
@@ -69,8 +66,8 @@ pub async fn news(
     let Some(settings) = ctx.data().store.guild_settings(guild_id).await else {
         let locale = BotLocale::from_discord_locale(ctx.locale());
         let msg = match locale {
-            BotLocale::Ru => "Сначала привяжите каналы через `/setup`.",
-            BotLocale::En => "Please configure channels first using `/setup`.",
+            BotLocale::Ru => "Сначала привяжите каналы игр через `/game`.",
+            BotLocale::En => "Please configure game channels first using `/game`.",
         };
         ctx.say(msg).await?;
         return Ok(());
@@ -80,54 +77,12 @@ pub async fn news(
     let target = game.unwrap_or(NewsTarget::All);
     let reset = reset_cache.unwrap_or(false);
     if reset {
-        match target {
-            NewsTarget::All => ctx.data().store.clear_seen_news(guild_id).await?,
-            NewsTarget::Lol => {
+        match target.as_game() {
+            None => ctx.data().store.clear_seen_news(guild_id).await?,
+            Some(g) => {
                 ctx.data()
                     .store
-                    .clear_seen_news_for_game(guild_id, Game::LeagueOfLegends, |url| {
-                        url_matches_target(url, NewsTarget::Lol)
-                    })
-                    .await?;
-            }
-            NewsTarget::Deadlock => {
-                ctx.data()
-                    .store
-                    .clear_seen_news_for_game(guild_id, Game::Deadlock, |url| {
-                        url_matches_target(url, NewsTarget::Deadlock)
-                    })
-                    .await?;
-            }
-            NewsTarget::Cs2 => {
-                ctx.data()
-                    .store
-                    .clear_seen_news_for_game(guild_id, Game::CounterStrike2, |url| {
-                        url_matches_target(url, NewsTarget::Cs2)
-                    })
-                    .await?;
-            }
-            NewsTarget::Dota2 => {
-                ctx.data()
-                    .store
-                    .clear_seen_news_for_game(guild_id, Game::Dota2, |url| {
-                        url_matches_target(url, NewsTarget::Dota2)
-                    })
-                    .await?;
-            }
-            NewsTarget::Overwatch2 => {
-                ctx.data()
-                    .store
-                    .clear_seen_news_for_game(guild_id, Game::Overwatch2, |url| {
-                        url_matches_target(url, NewsTarget::Overwatch2)
-                    })
-                    .await?;
-            }
-            NewsTarget::Valorant => {
-                ctx.data()
-                    .store
-                    .clear_seen_news_for_game(guild_id, Game::Valorant, |url| {
-                        url_matches_target(url, NewsTarget::Valorant)
-                    })
+                    .clear_seen_news_for_game(guild_id, g, |url| g.url_matches(url))
                     .await?;
             }
         }
@@ -138,155 +93,51 @@ pub async fn news(
     let store = &ctx.data().store;
     let interactions = &ctx.data().interactions;
     let delivery_gate = &ctx.data().delivery_gate;
-    let mut lol_sent = 0usize;
-    let mut deadlock_sent = 0usize;
-    let mut cs2_sent = 0usize;
-    let mut dota2_sent = 0usize;
-    let mut overwatch_sent = 0usize;
-    let mut valorant_sent = 0usize;
+    let providers = &ctx.data().providers;
 
-    if matches!(target, NewsTarget::All | NewsTarget::Lol) && settings.lol_channel.is_some() {
-        let articles = ctx
-            .data()
-            .riot
-            .fetch_latest_news_for_locale(locale, limit)
-            .await?;
-        lol_sent = publisher
-            .deliver_news_for_guild(
-                store,
-                interactions,
-                delivery_gate,
-                guild_id,
-                &articles,
-                reset,
-            )
-            .await?;
-    }
-
-    if matches!(target, NewsTarget::All | NewsTarget::Deadlock)
-        && settings.deadlock_channel.is_some()
-    {
-        let articles = ctx.data().deadlock.fetch_latest_news(limit).await?;
-        deadlock_sent = publisher
-            .deliver_news_for_guild(
-                store,
-                interactions,
-                delivery_gate,
-                guild_id,
-                &articles,
-                reset,
-            )
-            .await?;
-    }
-
-    if matches!(target, NewsTarget::All | NewsTarget::Cs2) && settings.cs2_channel.is_some() {
-        let articles = ctx.data().cs2.fetch_latest_news(limit).await?;
-        cs2_sent = publisher
-            .deliver_news_for_guild(
-                store,
-                interactions,
-                delivery_gate,
-                guild_id,
-                &articles,
-                reset,
-            )
-            .await?;
-    }
-
-    if matches!(target, NewsTarget::All | NewsTarget::Dota2) && settings.dota2_channel.is_some() {
-        let articles = ctx.data().dota2.fetch_latest_news(limit).await?;
-        dota2_sent = publisher
-            .deliver_news_for_guild(
-                store,
-                interactions,
-                delivery_gate,
-                guild_id,
-                &articles,
-                reset,
-            )
-            .await?;
-    }
-
-    if matches!(target, NewsTarget::All | NewsTarget::Overwatch2)
-        && settings.overwatch_channel.is_some()
-    {
-        let articles = ctx
-            .data()
-            .overwatch
-            .fetch_latest_news_for_locale(locale, limit)
-            .await?;
-        overwatch_sent = publisher
-            .deliver_news_for_guild(
-                store,
-                interactions,
-                delivery_gate,
-                guild_id,
-                &articles,
-                reset,
-            )
-            .await?;
-    }
-
-    if matches!(target, NewsTarget::All | NewsTarget::Valorant)
-        && settings.valorant_channel.is_some()
-    {
-        let articles = ctx
-            .data()
-            .riot
-            .fetch_latest_valorant_news_for_locale(locale, limit)
-            .await?;
-        valorant_sent = publisher
-            .deliver_news_for_guild(
-                store,
-                interactions,
-                delivery_gate,
-                guild_id,
-                &articles,
-                reset,
-            )
-            .await?;
-    }
-
-    let msg = match locale {
-        BotLocale::Ru => {
-            let cache_note = if reset {
-                match target {
-                    NewsTarget::All => " (кэш этого сервера очищен)",
-                    NewsTarget::Lol => " (кэш LoL очищен)",
-                    NewsTarget::Valorant => " (кэш VALORANT очищен)",
-                    NewsTarget::Overwatch2 => " (кэш Overwatch 2 очищен)",
-                    NewsTarget::Deadlock => " (кэш Deadlock очищен)",
-                    NewsTarget::Cs2 => " (кэш CS2 очищен)",
-                    NewsTarget::Dota2 => " (кэш Dota 2 очищен)",
-                }
-            } else {
-                ""
-            };
-            format!(
-                "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** LoL, **{valorant_sent}** VALORANT, **{overwatch_sent}** OW2, **{deadlock_sent}** Deadlock, **{cs2_sent}** CS2 и **{dota2_sent}** Dota 2."
-            )
+    let mut summary_parts = Vec::new();
+    for &g in target.games() {
+        if settings.channel_for(g).is_none() {
+            continue;
         }
-        BotLocale::En => {
-            let cache_note = if reset {
-                match target {
-                    NewsTarget::All => " (server cache cleared)",
-                    NewsTarget::Lol => " (LoL cache cleared)",
-                    NewsTarget::Valorant => " (VALORANT cache cleared)",
-                    NewsTarget::Overwatch2 => " (Overwatch 2 cache cleared)",
-                    NewsTarget::Deadlock => " (Deadlock cache cleared)",
-                    NewsTarget::Cs2 => " (CS2 cache cleared)",
-                    NewsTarget::Dota2 => " (Dota 2 cache cleared)",
-                }
-            } else {
-                ""
-            };
-            format!(
-                "✅ Check complete{cache_note}: posted **{lol_sent}** LoL, **{valorant_sent}** VALORANT, **{overwatch_sent}** OW2, **{deadlock_sent}** Deadlock, **{cs2_sent}** CS2, and **{dota2_sent}** Dota 2."
+        let articles = providers.fetch_news_for_game(g, locale, limit).await?;
+        let sent = publisher
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                &articles,
+                reset,
             )
+            .await?;
+        summary_parts.push(format!("**{sent}** {}", g.meta().short_name));
+    }
+
+    let msg = if summary_parts.is_empty() {
+        match locale {
+            BotLocale::Ru => "⚠️ Для выбранных игр не привязаны каналы. Используйте `/game <игра> news_channel:#канал`.".to_string(),
+            BotLocale::En => "⚠️ No channels are configured for the selected games. Use `/game <game> news_channel:#channel`.".to_string(),
+        }
+    } else {
+        let cache_note = if reset {
+            match (locale, target.as_game()) {
+                (BotLocale::Ru, None) => " (кэш этого сервера очищен)".to_string(),
+                (BotLocale::Ru, Some(g)) => format!(" (кэш {} очищен)", g.meta().short_name),
+                (BotLocale::En, None) => " (server cache cleared)".to_string(),
+                (BotLocale::En, Some(g)) => format!(" ({} cache cleared)", g.meta().short_name),
+            }
+        } else {
+            String::new()
+        };
+        let joined = summary_parts.join(", ");
+        match locale {
+            BotLocale::Ru => format!("✅ Проверка завершена{cache_note}: отправлено {joined}."),
+            BotLocale::En => format!("✅ Check complete{cache_note}: posted {joined}."),
         }
     };
-    ctx.say(msg).await?;
 
+    ctx.say(msg).await?;
     Ok(())
 }
 
@@ -306,7 +157,7 @@ pub async fn clash_lfg(
 
     let cup_name = match title {
         Some(t) if !t.trim().is_empty() => t,
-        _ => match ctx.data().riot.fetch_upcoming_clash().await {
+        _ => match ctx.data().providers.riot.fetch_upcoming_clash().await {
             Ok(events) if !events.is_empty() => events[0].cup_title.clone(),
             _ => default_cup.to_string(),
         },
@@ -338,6 +189,7 @@ pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
     let locale = resolve_ctx_locale(ctx).await;
     let rot = ctx
         .data()
+        .providers
         .riot
         .fetch_champion_rotation_for_locale(locale)
         .await?;
@@ -396,7 +248,7 @@ pub async fn rotation(ctx: Context<'_>) -> Result<(), BotError> {
 pub async fn clash(ctx: Context<'_>) -> Result<(), BotError> {
     ctx.defer().await?;
     let locale = resolve_ctx_locale(ctx).await;
-    let events = ctx.data().riot.fetch_upcoming_clash().await?;
+    let events = ctx.data().providers.riot.fetch_upcoming_clash().await?;
 
     let components = if events.is_empty() {
         let (head, empty_text) = match locale {

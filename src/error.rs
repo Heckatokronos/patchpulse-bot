@@ -1,3 +1,4 @@
+use crate::storage::BotLocale;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -22,6 +23,25 @@ pub enum BotError {
 
     #[error("Ошибка парсинга ответа: {0}")]
     Parse(String),
+}
+
+impl BotError {
+    pub fn user_message(&self, locale: BotLocale) -> String {
+        match locale {
+            BotLocale::Ru => self.to_string(),
+            BotLocale::En => match self {
+                Self::Http(e) => format!("HTTP request failed: {e}"),
+                Self::Json(e) => format!("JSON serialization error: {e}"),
+                Self::Io(e) => format!("File I/O error: {e}"),
+                Self::Discord(e) => format!("Discord API error: {e}"),
+                Self::Voice(msg) => format!("Voice module error: {msg}"),
+                Self::RiotUnauthorized { status } => {
+                    format!("Invalid or expired Riot API Key (HTTP {status})")
+                }
+                Self::Parse(msg) => format!("Response parsing error: {msg}"),
+            },
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, BotError>;

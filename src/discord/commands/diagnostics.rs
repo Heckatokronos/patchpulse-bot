@@ -239,7 +239,7 @@ pub async fn build_health_v2_components(
 pub async fn status(ctx: Context<'_>) -> Result<(), BotError> {
     ctx.defer().await?;
     let locale = resolve_ctx_locale(ctx).await;
-    let riot = &ctx.data().riot;
+    let riot = &ctx.data().providers.riot;
     let alerts = riot.fetch_status_for_locale(locale).await?;
     let components = build_status_v2_components(&alerts, &riot.platform, locale);
     reply_v2_deferred(ctx, components, false).await?;
@@ -254,7 +254,7 @@ pub async fn health(ctx: Context<'_>) -> Result<(), BotError> {
     let components = build_health_v2_components(
         &ctx.data().metrics,
         &ctx.data().store,
-        &ctx.data().riot,
+        &ctx.data().providers.riot,
         locale,
     )
     .await;
