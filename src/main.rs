@@ -9,6 +9,7 @@ use patchpulse_bot::models::BotMetrics;
 use patchpulse_bot::providers::cs2::Cs2Client;
 use patchpulse_bot::providers::deadlock::DeadlockClient;
 use patchpulse_bot::providers::dota2::Dota2Client;
+use patchpulse_bot::providers::overwatch::OverwatchClient;
 use patchpulse_bot::providers::riot::RiotClient;
 use patchpulse_bot::storage;
 use patchpulse_bot::worker;
@@ -37,6 +38,7 @@ async fn main() -> error::Result<()> {
     let deadlock = Arc::new(DeadlockClient::new());
     let cs2 = Arc::new(Cs2Client::new());
     let dota2 = Arc::new(Dota2Client::new());
+    let overwatch = Arc::new(OverwatchClient::new());
     let interactions = Arc::new(InteractionStore::new());
     let delivery_gate = Arc::new(NewsDeliveryGate::new());
     let metrics = Arc::new(BotMetrics::new());
@@ -51,6 +53,7 @@ async fn main() -> error::Result<()> {
         deadlock: Arc::clone(&deadlock),
         cs2: Arc::clone(&cs2),
         dota2: Arc::clone(&dota2),
+        overwatch: Arc::clone(&overwatch),
         store: Arc::clone(&store),
         interactions: Arc::clone(&interactions),
         delivery_gate: Arc::clone(&delivery_gate),
@@ -98,6 +101,7 @@ async fn main() -> error::Result<()> {
         deadlock,
         cs2,
         dota2,
+        overwatch,
         store,
         interactions,
         delivery_gate,

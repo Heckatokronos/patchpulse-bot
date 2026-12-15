@@ -10,10 +10,14 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum NewsTarget {
-    #[name = "All games (LoL + Deadlock + CS2 + Dota 2)"]
+    #[name = "All games"]
     All,
     #[name = "League of Legends"]
     Lol,
+    #[name = "VALORANT"]
+    Valorant,
+    #[name = "Overwatch 2"]
+    Overwatch2,
     #[name = "Deadlock"]
     Deadlock,
     #[name = "Counter-Strike 2"]
@@ -27,6 +31,14 @@ fn url_matches_target(url: &str, target: NewsTarget) -> bool {
     match target {
         NewsTarget::All => true,
         NewsTarget::Lol => lower.contains("leagueoflegends.com"),
+        NewsTarget::Valorant => {
+            lower.contains("playvalorant.com") || lower.contains("valorantesports.com")
+        }
+        NewsTarget::Overwatch2 => {
+            lower.contains("overwatch.blizzard.com")
+                || lower.contains("/2357570")
+                || lower.contains("overwatch")
+        }
         NewsTarget::Deadlock => {
             lower.contains("playdeadlock.com")
                 || lower.contains("/1422450")
@@ -102,6 +114,22 @@ pub async fn news(
                     })
                     .await?;
             }
+            NewsTarget::Overwatch2 => {
+                ctx.data()
+                    .store
+                    .clear_seen_news_for_game(guild_id, Game::Overwatch2, |url| {
+                        url_matches_target(url, NewsTarget::Overwatch2)
+                    })
+                    .await?;
+            }
+            NewsTarget::Valorant => {
+                ctx.data()
+                    .store
+                    .clear_seen_news_for_game(guild_id, Game::Valorant, |url| {
+                        url_matches_target(url, NewsTarget::Valorant)
+                    })
+                    .await?;
+            }
         }
     }
 
@@ -114,6 +142,8 @@ pub async fn news(
     let mut deadlock_sent = 0usize;
     let mut cs2_sent = 0usize;
     let mut dota2_sent = 0usize;
+    let mut overwatch_sent = 0usize;
+    let mut valorant_sent = 0usize;
 
     if matches!(target, NewsTarget::All | NewsTarget::Lol) && settings.lol_channel.is_some() {
         let articles = ctx
@@ -177,12 +207,54 @@ pub async fn news(
             .await?;
     }
 
+    if matches!(target, NewsTarget::All | NewsTarget::Overwatch2)
+        && settings.overwatch_channel.is_some()
+    {
+        let articles = ctx
+            .data()
+            .overwatch
+            .fetch_latest_news_for_locale(locale, limit)
+            .await?;
+        overwatch_sent = publisher
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                &articles,
+                reset,
+            )
+            .await?;
+    }
+
+    if matches!(target, NewsTarget::All | NewsTarget::Valorant)
+        && settings.valorant_channel.is_some()
+    {
+        let articles = ctx
+            .data()
+            .riot
+            .fetch_latest_valorant_news_for_locale(locale, limit)
+            .await?;
+        valorant_sent = publisher
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                &articles,
+                reset,
+            )
+            .await?;
+    }
+
     let msg = match locale {
         BotLocale::Ru => {
             let cache_note = if reset {
                 match target {
                     NewsTarget::All => " (кэш этого сервера очищен)",
                     NewsTarget::Lol => " (кэш LoL очищен)",
+                    NewsTarget::Valorant => " (кэш VALORANT очищен)",
+                    NewsTarget::Overwatch2 => " (кэш Overwatch 2 очищен)",
                     NewsTarget::Deadlock => " (кэш Deadlock очищен)",
                     NewsTarget::Cs2 => " (кэш CS2 очищен)",
                     NewsTarget::Dota2 => " (кэш Dota 2 очищен)",
@@ -191,7 +263,7 @@ pub async fn news(
                 ""
             };
             format!(
-                "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** LoL, **{deadlock_sent}** Deadlock, **{cs2_sent}** CS2 и **{dota2_sent}** Dota 2."
+                "✅ Проверка завершена{cache_note}: отправлено **{lol_sent}** LoL, **{valorant_sent}** VALORANT, **{overwatch_sent}** OW2, **{deadlock_sent}** Deadlock, **{cs2_sent}** CS2 и **{dota2_sent}** Dota 2."
             )
         }
         BotLocale::En => {
@@ -199,6 +271,8 @@ pub async fn news(
                 match target {
                     NewsTarget::All => " (server cache cleared)",
                     NewsTarget::Lol => " (LoL cache cleared)",
+                    NewsTarget::Valorant => " (VALORANT cache cleared)",
+                    NewsTarget::Overwatch2 => " (Overwatch 2 cache cleared)",
                     NewsTarget::Deadlock => " (Deadlock cache cleared)",
                     NewsTarget::Cs2 => " (CS2 cache cleared)",
                     NewsTarget::Dota2 => " (Dota 2 cache cleared)",
@@ -207,7 +281,7 @@ pub async fn news(
                 ""
             };
             format!(
-                "✅ Check complete{cache_note}: posted **{lol_sent}** LoL, **{deadlock_sent}** Deadlock, **{cs2_sent}** CS2, and **{dota2_sent}** Dota 2."
+                "✅ Check complete{cache_note}: posted **{lol_sent}** LoL, **{valorant_sent}** VALORANT, **{overwatch_sent}** OW2, **{deadlock_sent}** Deadlock, **{cs2_sent}** CS2, and **{dota2_sent}** Dota 2."
             )
         }
     };

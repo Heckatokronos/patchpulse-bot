@@ -512,6 +512,12 @@ impl<'a> DiscordPublisher<'a> {
             Game::Deadlock => (settings.deadlock_channel, 0xE05A2B, "Deadlock • Valve"),
             Game::CounterStrike2 => (settings.cs2_channel, 0xDE9B35, "Counter-Strike 2 • Valve"),
             Game::Dota2 => (settings.dota2_channel, 0xC23C2A, "Dota 2 • Valve"),
+            Game::Overwatch2 => (
+                settings.overwatch_channel,
+                0xF99E1A,
+                "Overwatch 2 • Blizzard",
+            ),
+            Game::Valorant => (settings.valorant_channel, 0xFF4655, "VALORANT • Riot Games"),
         };
 
         let Some(channel) = target_channel else {
@@ -675,6 +681,8 @@ impl<'a> DiscordPublisher<'a> {
                 Game::Deadlock => settings.deadlock_channel,
                 Game::CounterStrike2 => settings.cs2_channel,
                 Game::Dota2 => settings.dota2_channel,
+                Game::Overwatch2 => settings.overwatch_channel,
+                Game::Valorant => settings.valorant_channel,
             };
             if target_channel.is_none() {
                 continue;

@@ -24,6 +24,8 @@ pub fn game_storage_key(game: Game) -> &'static str {
         Game::Deadlock => "deadlock",
         Game::CounterStrike2 => "cs2",
         Game::Dota2 => "dota2",
+        Game::Overwatch2 => "overwatch2",
+        Game::Valorant => "valorant",
     }
 }
 
@@ -171,6 +173,10 @@ pub struct GuildSettings {
     pub cs2_channel: Option<ChannelId>,
     #[serde(default)]
     pub dota2_channel: Option<ChannelId>,
+    #[serde(default)]
+    pub overwatch_channel: Option<ChannelId>,
+    #[serde(default)]
+    pub valorant_channel: Option<ChannelId>,
     #[serde(default)]
     pub patch_role: Option<RoleId>,
     #[serde(default)]

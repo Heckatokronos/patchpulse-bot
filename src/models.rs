@@ -9,6 +9,8 @@ pub enum Game {
     Deadlock,
     CounterStrike2,
     Dota2,
+    Overwatch2,
+    Valorant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,24 +106,30 @@ pub struct PresenceSnapshot {
     pub cs2_patch: Option<String>,
     pub deadlock_patch: Option<String>,
     pub dota2_patch: Option<String>,
+    pub valorant_patch: Option<String>,
     pub lol_status: Option<String>,
     pub clash_status: Option<String>,
     pub lol_latest: Option<String>,
     pub deadlock_latest: Option<String>,
     pub cs2_latest: Option<String>,
     pub dota2_latest: Option<String>,
+    pub overwatch_latest: Option<String>,
+    pub valorant_latest: Option<String>,
     pub guilds_count: usize,
 }
 
 impl PresenceSnapshot {
     pub fn build_pool(&self) -> Vec<String> {
         let mut pool = vec![
-            "🎮 LoL • Deadlock • CS2 • Dota 2".to_string(),
+            "🎮 LoL • Valorant • OW2 • CS2 • Dota 2 • Deadlock".to_string(),
             "🔄 Free Champions • /rotation".to_string(),
             "⚔️ Clash LFG • /clash_lfg".to_string(),
         ];
 
         if let Some(p) = &self.lol_patch {
+            pool.push(p.clone());
+        }
+        if let Some(p) = &self.valorant_patch {
             pool.push(p.clone());
         }
         if let Some(p) = &self.cs2_patch {
@@ -143,6 +151,12 @@ impl PresenceSnapshot {
             pool.push(s.clone());
         }
         if let Some(s) = &self.lol_latest {
+            pool.push(s.clone());
+        }
+        if let Some(s) = &self.valorant_latest {
+            pool.push(s.clone());
+        }
+        if let Some(s) = &self.overwatch_latest {
             pool.push(s.clone());
         }
         if let Some(s) = &self.deadlock_latest {
@@ -247,7 +261,9 @@ impl BotMetrics {
         self.presence
             .read()
             .map(|g| g.build_pool())
-            .unwrap_or_else(|_| vec!["🎮 LoL • Deadlock • CS2 • Dota 2".to_string()])
+            .unwrap_or_else(|_| {
+                vec!["🎮 LoL • Valorant • OW2 • CS2 • Dota 2 • Deadlock".to_string()]
+            })
     }
 }
 

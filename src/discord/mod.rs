@@ -10,6 +10,7 @@ use crate::models::BotMetrics;
 use crate::providers::cs2::Cs2Client;
 use crate::providers::deadlock::DeadlockClient;
 use crate::providers::dota2::Dota2Client;
+use crate::providers::overwatch::OverwatchClient;
 use crate::providers::riot::RiotClient;
 use crate::storage::{BotLocale, StateStore};
 use interactions::InteractionStore;
@@ -31,6 +32,7 @@ pub struct AppState {
     pub deadlock: Arc<DeadlockClient>,
     pub cs2: Arc<Cs2Client>,
     pub dota2: Arc<Dota2Client>,
+    pub overwatch: Arc<OverwatchClient>,
     pub store: Arc<StateStore>,
     pub interactions: Arc<InteractionStore>,
     pub delivery_gate: Arc<NewsDeliveryGate>,

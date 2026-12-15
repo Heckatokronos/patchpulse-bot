@@ -7,7 +7,8 @@ use crate::models::{BotMetrics, Game, NewsCategory};
 use crate::providers::cs2::Cs2Client;
 use crate::providers::deadlock::DeadlockClient;
 use crate::providers::dota2::Dota2Client;
-use crate::providers::riot::news::extract_lol_patch_number;
+use crate::providers::overwatch::OverwatchClient;
+use crate::providers::riot::news::{extract_lol_patch_number, extract_valorant_patch_number};
 use crate::providers::riot::RiotClient;
 use crate::storage::{BotLocale, GuildSettings, StateStore};
 use chrono::{Duration, Utc};
@@ -37,6 +38,7 @@ pub async fn run_background_poller(
     deadlock: Arc<DeadlockClient>,
     cs2: Arc<Cs2Client>,
     dota2: Arc<Dota2Client>,
+    overwatch: Arc<OverwatchClient>,
     store: Arc<StateStore>,
     interactions: Arc<InteractionStore>,
     delivery_gate: Arc<NewsDeliveryGate>,
@@ -64,7 +66,7 @@ pub async fn run_background_poller(
             p.guilds_count = guilds.len();
         });
 
-        info!("PatchPulse: запуск плановой проверки LoL, Deadlock, CS2 и Dota 2");
+        info!("PatchPulse: запуск плановой проверки LoL, VALORANT, OW2, Deadlock, CS2 и Dota 2");
 
         let poll_fut = async {
             tokio::join!(
@@ -72,6 +74,28 @@ pub async fn run_background_poller(
                     &publisher,
                     &cfg,
                     &riot,
+                    &store,
+                    &interactions,
+                    &delivery_gate,
+                    &metrics,
+                    &public_snapshot,
+                    &guilds,
+                ),
+                poll_valorant(
+                    &publisher,
+                    &cfg,
+                    &riot,
+                    &store,
+                    &interactions,
+                    &delivery_gate,
+                    &metrics,
+                    &public_snapshot,
+                    &guilds,
+                ),
+                poll_overwatch(
+                    &publisher,
+                    &cfg,
+                    &overwatch,
                     &store,
                     &interactions,
                     &delivery_gate,
@@ -115,7 +139,7 @@ pub async fn run_background_poller(
             )
         };
 
-        let (lol_err, dl_err, cs2_err, dota2_err) = tokio::select! {
+        let (lol_err, val_err, ow_err, dl_err, cs2_err, dota2_err) = tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     info!("PatchPulse: фоновый поллер прерван сигналом остановки.");
@@ -127,7 +151,7 @@ pub async fn run_background_poller(
         };
 
         metrics.record_poll_success();
-        if lol_err || dl_err || cs2_err || dota2_err {
+        if lol_err || val_err || ow_err || dl_err || cs2_err || dota2_err {
             metrics.record_poll_error();
         }
     }
@@ -586,4 +610,139 @@ async fn poll_dota2(
             true
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn poll_valorant(
+    publisher: &DiscordPublisher<'_>,
+    cfg: &Config,
+    riot: &RiotClient,
+    store: &StateStore,
+    interactions: &InteractionStore,
+    delivery_gate: &NewsDeliveryGate,
+    metrics: &BotMetrics,
+    public_snapshot: &PublicSnapshot,
+    guilds: &HashMap<GuildId, GuildSettings>,
+) -> bool {
+    let mut had_errors = false;
+    let mut news_by_locale = HashMap::new();
+
+    for locale in BotLocale::ALL {
+        match riot
+            .fetch_latest_valorant_news_for_locale(locale, cfg.news_fetch_limit)
+            .await
+        {
+            Ok(articles) => {
+                public_snapshot.set_valorant_news_for_locale(locale, &articles);
+                if locale == BotLocale::En {
+                    if let Some(first) = articles.first() {
+                        let hint = truncate_status("🎯 VALORANT: ", &first.title);
+                        metrics.update_presence(|p| p.valorant_latest = Some(hint));
+                    }
+                    if let Some(patch_ver) = articles
+                        .iter()
+                        .filter(|a| a.category == NewsCategory::PatchNotes)
+                        .find_map(|a| extract_valorant_patch_number(&a.title, &a.url))
+                    {
+                        metrics.update_presence(|p| {
+                            p.valorant_patch = Some(format!("📌 VALORANT: Patch {patch_ver}"));
+                        });
+                    }
+                }
+                news_by_locale.insert(locale, articles);
+            }
+            Err(e) => {
+                had_errors = true;
+                warn!(
+                    "Не удалось спарсить новости VALORANT ({}): {e}",
+                    locale.riot_news_locale()
+                );
+            }
+        }
+    }
+
+    for &guild_id in guilds.keys() {
+        let locale = store.guild_locale(guild_id).await;
+        let Some(articles) = news_by_locale.get(&locale) else {
+            continue;
+        };
+        if let Err(e) = publisher
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                articles,
+                false,
+            )
+            .await
+        {
+            error!("Ошибка публикации новости VALORANT для {guild_id}: {e}");
+        }
+    }
+
+    had_errors
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn poll_overwatch(
+    publisher: &DiscordPublisher<'_>,
+    cfg: &Config,
+    overwatch: &OverwatchClient,
+    store: &StateStore,
+    interactions: &InteractionStore,
+    delivery_gate: &NewsDeliveryGate,
+    metrics: &BotMetrics,
+    public_snapshot: &PublicSnapshot,
+    guilds: &HashMap<GuildId, GuildSettings>,
+) -> bool {
+    let mut had_errors = false;
+    let mut news_by_locale = HashMap::new();
+
+    for locale in BotLocale::ALL {
+        match overwatch
+            .fetch_latest_news_for_locale(locale, cfg.news_fetch_limit)
+            .await
+        {
+            Ok(articles) => {
+                public_snapshot.set_overwatch_news_for_locale(locale, &articles);
+                if locale == BotLocale::En {
+                    if let Some(first) = articles.first() {
+                        let hint = truncate_status("🧡 Overwatch 2: ", &first.title);
+                        metrics.update_presence(|p| p.overwatch_latest = Some(hint));
+                    }
+                }
+                news_by_locale.insert(locale, articles);
+            }
+            Err(e) => {
+                had_errors = true;
+                warn!(
+                    "Не удалось получить новости Overwatch 2 ({}): {e}",
+                    locale.riot_news_locale()
+                );
+            }
+        }
+    }
+
+    for &guild_id in guilds.keys() {
+        let locale = store.guild_locale(guild_id).await;
+        let Some(articles) = news_by_locale.get(&locale) else {
+            continue;
+        };
+        if let Err(e) = publisher
+            .deliver_news_for_guild(
+                store,
+                interactions,
+                delivery_gate,
+                guild_id,
+                articles,
+                false,
+            )
+            .await
+        {
+            error!("Ошибка публикации новости Overwatch 2 для {guild_id}: {e}");
+        }
+    }
+
+    had_errors
 }

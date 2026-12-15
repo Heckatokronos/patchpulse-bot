@@ -16,15 +16,42 @@ impl RiotClient {
         locale: BotLocale,
         limit: usize,
     ) -> Result<Vec<NewsArticle>> {
-        let url = format!(
-            "https://www.leagueoflegends.com/{}/news/",
-            locale.riot_news_locale()
-        );
+        self.fetch_riot_site_news_for_locale(
+            Game::LeagueOfLegends,
+            "https://www.leagueoflegends.com",
+            locale,
+            limit,
+        )
+        .await
+    }
+
+    pub async fn fetch_latest_valorant_news_for_locale(
+        &self,
+        locale: BotLocale,
+        limit: usize,
+    ) -> Result<Vec<NewsArticle>> {
+        self.fetch_riot_site_news_for_locale(
+            Game::Valorant,
+            "https://playvalorant.com",
+            locale,
+            limit,
+        )
+        .await
+    }
+
+    async fn fetch_riot_site_news_for_locale(
+        &self,
+        game: Game,
+        base_origin: &str,
+        locale: BotLocale,
+        limit: usize,
+    ) -> Result<Vec<NewsArticle>> {
+        let url = format!("{base_origin}/{}/news/", locale.riot_news_locale());
         let html = self.get_text_with_retry(&url, false).await?;
 
         let next_data = parse_next_data(&html)?;
         let mut articles = Vec::new();
-        extract_articles(&next_data, &mut articles);
+        extract_articles(&next_data, game, base_origin, &mut articles);
         articles.truncate(limit);
 
         for article in &mut articles {
@@ -97,7 +124,7 @@ fn parse_next_data(html: &str) -> Result<Value> {
     Ok(serde_json::from_str(&html[start..start + end])?)
 }
 
-fn extract_articles(val: &Value, out: &mut Vec<NewsArticle>) {
+fn extract_articles(val: &Value, game: Game, base_origin: &str, out: &mut Vec<NewsArticle>) {
     match val {
         Value::Object(map) => {
             if let (Some(title), Some(rel_url)) = (
@@ -108,7 +135,7 @@ fn extract_articles(val: &Value, out: &mut Vec<NewsArticle>) {
                     let full_url = if rel_url.starts_with("http") {
                         rel_url.to_string()
                     } else {
-                        format!("https://www.leagueoflegends.com{rel_url}")
+                        format!("{base_origin}{rel_url}")
                     };
 
                     let desc = map
@@ -120,7 +147,7 @@ fn extract_articles(val: &Value, out: &mut Vec<NewsArticle>) {
                     if !out.iter().any(|a| a.url == full_url) {
                         let cleaned = clean_rich_text(desc, 900, false, true);
                         out.push(NewsArticle {
-                            game: Game::LeagueOfLegends,
+                            game,
                             category: NewsCategory::from_title_and_url(title, &full_url),
                             url: full_url,
                             title: title.to_string(),
@@ -135,12 +162,12 @@ fn extract_articles(val: &Value, out: &mut Vec<NewsArticle>) {
                 }
             }
             for v in map.values() {
-                extract_articles(v, out);
+                extract_articles(v, game, base_origin, out);
             }
         }
         Value::Array(arr) => {
             for v in arr {
-                extract_articles(v, out);
+                extract_articles(v, game, base_origin, out);
             }
         }
         _ => {}
@@ -222,9 +249,63 @@ pub fn extract_lol_patch_number(title: &str, url: &str) -> Option<String> {
     None
 }
 
+/// Извлекает номер патча VALORANT (например, `10.04` или `9.11`) из заголовка или URL.
+pub fn extract_valorant_patch_number(title: &str, url: &str) -> Option<String> {
+    for token in title.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let trimmed = token.trim_matches('.');
+        if let Some((major, minor)) = trimmed.split_once('.') {
+            if !minor.contains('.')
+                && (1..=2).contains(&major.len())
+                && (1..=2).contains(&minor.len())
+                && major.parse::<u32>().is_ok_and(|m| (1..=40).contains(&m))
+                && minor.parse::<u32>().is_ok()
+            {
+                return Some(format!("{major}.{minor}"));
+            }
+        }
+    }
+
+    let lower_url = url.to_ascii_lowercase();
+    if let Some(pos) = lower_url.find("patch-notes-") {
+        let rest = &lower_url[pos + 12..];
+        let mut parts = rest.split('-');
+        if let (Some(major), Some(minor)) = (parts.next(), parts.next()) {
+            if (1..=2).contains(&major.len())
+                && (1..=2).contains(&minor.len())
+                && major.chars().all(|c| c.is_ascii_digit())
+                && minor.chars().all(|c| c.is_ascii_digit())
+            {
+                return Some(format!("{major}.{minor}"));
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_valorant_patch_number_reads_official_patch() {
+        assert_eq!(
+            extract_valorant_patch_number(
+                "VALORANT Patch Notes 10.04",
+                "https://playvalorant.com/en-us/news/game-updates/valorant-patch-notes-10-04/"
+            )
+            .as_deref(),
+            Some("10.04")
+        );
+        assert_eq!(
+            extract_valorant_patch_number(
+                "Список изменений патча",
+                "https://playvalorant.com/ru-ru/news/game-updates/valorant-patch-notes-9-11/"
+            )
+            .as_deref(),
+            Some("9.11")
+        );
+    }
 
     #[test]
     fn extract_lol_patch_number_reads_official_patch_number() {

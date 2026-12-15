@@ -103,6 +103,8 @@ struct LocalizedSnapshot {
     status_updated_at: Option<i64>,
     rotation: Option<PublicRotation>,
     lol_news: Vec<PublicArticle>,
+    overwatch_news: Vec<PublicArticle>,
+    valorant_news: Vec<PublicArticle>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -196,6 +198,28 @@ impl PublicSnapshot {
         }
     }
 
+    pub fn set_overwatch_news_for_locale(&self, locale: BotLocale, articles: &[NewsArticle]) {
+        if let Ok(mut g) = self.inner.write() {
+            let mapped: Vec<PublicArticle> = articles
+                .iter()
+                .take(MAX_PUBLIC_ARTICLES_PER_GAME)
+                .map(PublicArticle::from)
+                .collect();
+            g.by_locale.entry(locale).or_default().overwatch_news = mapped;
+        }
+    }
+
+    pub fn set_valorant_news_for_locale(&self, locale: BotLocale, articles: &[NewsArticle]) {
+        if let Ok(mut g) = self.inner.write() {
+            let mapped: Vec<PublicArticle> = articles
+                .iter()
+                .take(MAX_PUBLIC_ARTICLES_PER_GAME)
+                .map(PublicArticle::from)
+                .collect();
+            g.by_locale.entry(locale).or_default().valorant_news = mapped;
+        }
+    }
+
     pub fn set_news(&self, game: Game, articles: &[NewsArticle]) {
         if let Ok(mut g) = self.inner.write() {
             let mapped: Vec<PublicArticle> = articles
@@ -210,6 +234,12 @@ impl PublicSnapshot {
                 Game::Deadlock => g.deadlock_news = mapped,
                 Game::CounterStrike2 => g.cs2_news = mapped,
                 Game::Dota2 => g.dota2_news = mapped,
+                Game::Overwatch2 => {
+                    g.by_locale.entry(BotLocale::En).or_default().overwatch_news = mapped;
+                }
+                Game::Valorant => {
+                    g.by_locale.entry(BotLocale::En).or_default().valorant_news = mapped;
+                }
             }
         }
     }
@@ -237,6 +267,22 @@ impl PublicSnapshot {
             snap.by_locale
                 .get(&fallback_loc)
                 .map(|s| s.lol_news.clone())
+                .unwrap_or_default()
+        };
+        let overwatch_news = if !loc_data.overwatch_news.is_empty() {
+            loc_data.overwatch_news
+        } else {
+            snap.by_locale
+                .get(&fallback_loc)
+                .map(|s| s.overwatch_news.clone())
+                .unwrap_or_default()
+        };
+        let valorant_news = if !loc_data.valorant_news.is_empty() {
+            loc_data.valorant_news
+        } else {
+            snap.by_locale
+                .get(&fallback_loc)
+                .map(|s| s.valorant_news.clone())
                 .unwrap_or_default()
         };
         let rotation = loc_data.rotation.or_else(|| {
@@ -279,6 +325,8 @@ impl PublicSnapshot {
                 "deadlock": snap.deadlock_news,
                 "cs2": snap.cs2_news,
                 "dota2": snap.dota2_news,
+                "overwatch2": overwatch_news,
+                "valorant": valorant_news,
             }
         });
 
@@ -637,6 +685,32 @@ mod tests {
                 image_url: None,
             }],
         );
+        snap.set_overwatch_news_for_locale(
+            BotLocale::En,
+            &[NewsArticle {
+                game: Game::Overwatch2,
+                category: NewsCategory::PatchNotes,
+                url: "https://overwatch.blizzard.com/en-us/news/patch-notes/#patch-2026-12-11"
+                    .into(),
+                title: "Overwatch Retail Patch Notes".into(),
+                description: "Bug Fix Update".into(),
+                full_description: "Bug Fix Update".into(),
+                image_url: None,
+            }],
+        );
+        snap.set_valorant_news_for_locale(
+            BotLocale::En,
+            &[NewsArticle {
+                game: Game::Valorant,
+                category: NewsCategory::PatchNotes,
+                url: "https://playvalorant.com/en-us/news/game-updates/valorant-patch-notes-10-04/"
+                    .into(),
+                title: "VALORANT Patch Notes 10.04".into(),
+                description: "Agent balance updates".into(),
+                full_description: "Agent balance updates".into(),
+                image_url: None,
+            }],
+        );
         let metrics = Arc::new(BotMetrics::new());
         let (tx, rx) = watch::channel(false);
 
@@ -676,6 +750,8 @@ mod tests {
         assert!(ok.contains("Minor Update"), "{ok}");
         assert!(ok.contains("Patch 26.24 Notes"), "{ok}");
         assert!(ok.contains("Gameplay Update 7.38"), "{ok}");
+        assert!(ok.contains("Overwatch Retail Patch Notes"), "{ok}");
+        assert!(ok.contains("VALORANT Patch Notes 10.04"), "{ok}");
         assert!(ok.contains("X-Content-Type-Options: nosniff"), "{ok}");
 
         let ok_ru = send_raw(
