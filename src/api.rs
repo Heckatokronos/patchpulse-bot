@@ -5,11 +5,11 @@ use crate::models::{
 };
 use crate::storage::BotLocale;
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
@@ -22,6 +22,65 @@ const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_PUBLIC_ARTICLES_PER_GAME: usize = 3;
 const MAX_PUBLIC_ALERTS: usize = 5;
 const MAX_PUBLIC_CLASH: usize = 5;
+const MAX_PUBLIC_CHANGELOG: usize = 12;
+const RAW_CHANGELOG_JSON: &str = include_str!("../changelog.json");
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawChangelogEntry {
+    version: String,
+    date_ru: String,
+    date_en: String,
+    tag_ru: String,
+    tag_en: String,
+    title_ru: String,
+    title_en: String,
+    #[serde(default)]
+    paragraphs_ru: Vec<String>,
+    #[serde(default)]
+    paragraphs_en: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicChangelogEntry {
+    pub version: String,
+    pub date: String,
+    pub tag: String,
+    pub title: String,
+    pub paragraphs: Vec<String>,
+}
+
+fn embedded_changelog() -> &'static [RawChangelogEntry] {
+    static PARSED: OnceLock<Vec<RawChangelogEntry>> = OnceLock::new();
+    PARSED.get_or_init(|| {
+        serde_json::from_str::<Vec<RawChangelogEntry>>(RAW_CHANGELOG_JSON).unwrap_or_else(|e| {
+            error!("Не удалось распарсить встроенный changelog.json: {e}");
+            Vec::new()
+        })
+    })
+}
+
+pub fn changelog_for_locale(locale: BotLocale) -> Vec<PublicChangelogEntry> {
+    embedded_changelog()
+        .iter()
+        .take(MAX_PUBLIC_CHANGELOG)
+        .map(|entry| match locale {
+            BotLocale::Ru => PublicChangelogEntry {
+                version: entry.version.clone(),
+                date: entry.date_ru.clone(),
+                tag: entry.tag_ru.clone(),
+                title: entry.title_ru.clone(),
+                paragraphs: entry.paragraphs_ru.clone(),
+            },
+            BotLocale::En => PublicChangelogEntry {
+                version: entry.version.clone(),
+                date: entry.date_en.clone(),
+                tag: entry.tag_en.clone(),
+                title: entry.title_en.clone(),
+                paragraphs: entry.paragraphs_en.clone(),
+            },
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicArticle {
@@ -291,6 +350,7 @@ impl PublicSnapshot {
             "rotation": rotation,
             "clash": snap.clash,
             "news": news_map,
+            "changelog": changelog_for_locale(locale),
         });
 
         payload.to_string()
@@ -719,6 +779,7 @@ mod tests {
         assert!(ok.contains("Gameplay Update 7.38"), "{ok}");
         assert!(ok.contains("Overwatch Retail Patch Notes"), "{ok}");
         assert!(ok.contains("VALORANT Patch Notes 10.04"), "{ok}");
+        assert!(ok.contains("Release 0.7.0"), "{ok}");
         assert!(ok.contains("X-Content-Type-Options: nosniff"), "{ok}");
 
         let ok_ru = send_raw(
@@ -728,8 +789,20 @@ mod tests {
         .await;
         assert!(ok_ru.starts_with("HTTP/1.1 200 OK"), "{ok_ru}");
         assert!(ok_ru.contains("Обновление 26.24"), "{ok_ru}");
+        assert!(ok_ru.contains("Релиз 0.7.0"), "{ok_ru}");
 
         let _ = tx.send(true);
         let _ = handle.await;
+    }
+
+    #[test]
+    fn embedded_changelog_json_is_valid_and_matches_current_version() {
+        let ru = changelog_for_locale(BotLocale::Ru);
+        let en = changelog_for_locale(BotLocale::En);
+        assert!(!ru.is_empty(), "changelog.json не должен быть пустым");
+        assert_eq!(ru.len(), en.len());
+        assert_eq!(ru[0].version, APP_VERSION);
+        assert!(!ru[0].paragraphs.is_empty());
+        assert!(!en[0].paragraphs.is_empty());
     }
 }

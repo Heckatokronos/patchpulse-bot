@@ -1,0 +1,104 @@
+[
+  {
+    "version": "0.7.0",
+    "date_ru": "15 дек 2026",
+    "date_en": "Dec 15, 2026",
+    "tag_ru": "Релиз 0.7.0 · Новые игры и рефакторинг",
+    "tag_en": "Release 0.7.0 · New games & refactor",
+    "title_ru": "Dota 2, Overwatch 2, VALORANT, команда /game и обновление архитектуры",
+    "title_en": "Dota 2, Overwatch 2, VALORANT, /game command & core refactoring",
+    "paragraphs_ru": [
+      "Добавили новости и патчноуты сразу для трёх новых игр: Dota 2, VALORANT и Overwatch 2 (официальная страница патчей Blizzard вместе со Steam). Привязку игровых каналов вынесли в удобную команду /game, а в /setup остались только общие настройки сервера.",
+      "Заодно провели большой внутренний рефакторинг: объединили работу с сетью и источниками, убрали повторные запросы, перевели тексты ошибок на язык сервера и ускорили работу сайта. Поддерживать стабильность и подключать новые игры теперь заметно проще."
+    ],
+    "paragraphs_en": [
+      "Added patch notes and news feeds for three more games: Dota 2, VALORANT, and Overwatch 2 (combining official Blizzard patch notes with Steam). Per-game channel binding moved to a dedicated /game command, keeping /setup focused on server-wide options.",
+      "We also completed a broad under-the-hood refactor: unified network and feed handling, removed redundant requests, localized error replies per server, and sped up site loading. The bot is cleaner, faster, and ready for future games."
+    ]
+  },
+  {
+    "version": "0.6.5",
+    "date_ru": "14 дек 2026",
+    "date_en": "Dec 14, 2026",
+    "tag_ru": "Локализация",
+    "tag_en": "Localization",
+    "title_ru": "Выбор языка для каждого сервера (/language) и английская версия",
+    "title_en": "Per-server language switching (/language) & English by default",
+    "paragraphs_ru": [
+      "Бот по умолчанию работает на английском, а любой администратор может переключить свой сервер на русский командой /language или параметром в /setup.",
+      "При смене языка автоматически переключаются ответы бота, локализованные ленты новостей, переводы статуса серверов Riot и названия чемпионов в /rotation."
+    ],
+    "paragraphs_en": [
+      "PatchPulse defaults to English out of the box, while any server admin can switch to Russian anytime via /language or /setup.",
+      "Switching the language updates bot replies, localized news feeds, Riot server status translations, and champion names in /rotation."
+    ]
+  },
+  {
+    "version": "0.6.4",
+    "date_ru": "13 дек 2026",
+    "date_en": "Dec 13, 2026",
+    "tag_ru": "Патчноуты",
+    "tag_en": "Patch Notes",
+    "title_ru": "Группировка изменений по героям в новостях Steam",
+    "title_en": "Hero & map change grouping for Steam news",
+    "paragraphs_ru": [
+      "Разделы патчей Deadlock, CS2 и Dota 2 выделяются заголовками, а подряд идущие правки одного героя или карты собираются в один блок.",
+      "При обрезке длинного списка больше не остаются висячие заголовки, а полный текст открывается кнопкой «Подробнее»."
+    ],
+    "paragraphs_en": [
+      "Deadlock, CS2, and Dota 2 patch sections get native headings, and consecutive tweaks for the same hero or map are grouped cleanly together.",
+      "Truncated lists drop trailing orphan headings and open the complete notes via «Read more»."
+    ]
+  },
+  {
+    "version": "0.6.3",
+    "date_ru": "13 дек 2026",
+    "date_en": "Dec 13, 2026",
+    "tag_ru": "Интерфейс",
+    "tag_en": "Interface",
+    "title_ru": "Интерактивные карточки и сохранность /clash_lfg",
+    "title_en": "Interactive cards & persistent /clash_lfg rosters",
+    "paragraphs_ru": [
+      "Перешли на модульный формат карточек Discord: у каждой роли в Clash своя кнопка прямо в строке, а составы переживают перезапуск бота.",
+      "В /status и /health добавили кнопку «Обновить», чтобы не плодить новые сообщения при повторной проверке."
+    ],
+    "paragraphs_en": [
+      "Upgraded to modular Discord Components v2 cards: each Clash lane has its own inline button, and active rosters survive bot restarts.",
+      "Added an inline Refresh button to /status and /health so repeated checks update in place without spamming the channel."
+    ]
+  },
+  {
+    "version": "0.6.2",
+    "date_ru": "12 дек 2026",
+    "date_en": "Dec 12, 2026",
+    "tag_ru": "Голос · TTS",
+    "tag_en": "Voice · TTS",
+    "title_ru": "Старт речи за ~1.2 секунды вместо 10+",
+    "title_en": "~1.2s speech start instead of 10s+",
+    "paragraphs_ru": [
+      "Убрали долгую сетевую паузу перед началом озвучки и случайную смену голоса в середине длинных фраз.",
+      "Перевели вывод в чистый моно-режим с высоким битрейтом речи, реплики в очереди больше не обрываются."
+    ],
+    "paragraphs_en": [
+      "Eliminated the long network stall before voice playback and fixed mid-sentence voice switching on long messages.",
+      "Switched audio streaming to clean high-bitrate mono so queued callouts never clip or drop early."
+    ]
+  },
+  {
+    "version": "0.6.0",
+    "date_ru": "12 дек 2026",
+    "date_en": "Dec 12, 2026",
+    "tag_ru": "Релиз 0.6.0",
+    "tag_en": "Release 0.6.0",
+    "title_ru": "Новая схема ротации LoL и раздельный сброс новостей",
+    "title_en": "Updated LoL rotation schema & per-game news reset",
+    "paragraphs_ru": [
+      "Починили отображение бесплатных чемпионов после смены формата Riot (основной пул + пул для новичков).",
+      "Добавили защиту от дублей и возможность перевыгрузить ленту одной конкретной игры, не трогая остальные каналы."
+    ],
+    "paragraphs_en": [
+      "Restored free champion rotations after Riot changed the API schema (standard pool + new-player pool).",
+      "Added deduplication safeguards and per-game feed reset so admins can repost one game without touching other channels."
+    ]
+  }
+]
