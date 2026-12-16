@@ -28,7 +28,7 @@ impl NewsProviders {
         let http = SharedHttpClient::new();
         let steam = SteamNewsClient::new(http.clone());
         let riot = RiotClient::new(http.clone(), riot_api_key, riot_platform, news_locale);
-        let deadlock = DeadlockClient::new(http.clone(), steam.clone());
+        let deadlock = DeadlockClient::new(steam.clone());
         let overwatch = OverwatchClient::new(http, steam.clone());
 
         Self {

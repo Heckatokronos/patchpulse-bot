@@ -537,7 +537,7 @@ async fn poll_deadlock(pctx: &PollContext<'_>) -> bool {
             }
 
             pctx.deliver_to_guilds(Game::Deadlock, &articles).await;
-            !report.rss_ok || !report.steam_ok
+            !report.steam_ok
         }
         Err(e) => {
             pctx.metrics.record_deadlock_sources(false, false);

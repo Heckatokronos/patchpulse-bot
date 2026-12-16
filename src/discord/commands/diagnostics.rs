@@ -168,18 +168,10 @@ pub async fn build_health_v2_components(
             BotLocale::En => "*not checked yet*",
         }
     } else {
-        match (
-            locale,
-            metrics.deadlock_rss_ok.load(Ordering::Relaxed),
-            metrics.deadlock_steam_ok.load(Ordering::Relaxed),
-        ) {
-            (_, true, true) => "✅ RSS + Steam",
-            (BotLocale::Ru, false, true) => "⚠️ Только Steam (форум RSS недоступен)",
-            (BotLocale::Ru, true, false) => "⚠️ Только форум RSS (Steam недоступен)",
-            (BotLocale::Ru, false, false) => "❌ Оба источника недоступны",
-            (BotLocale::En, false, true) => "⚠️ Steam only (Forum RSS unreachable)",
-            (BotLocale::En, true, false) => "⚠️ Forum RSS only (Steam unreachable)",
-            (BotLocale::En, false, false) => "❌ Both sources unreachable",
+        match (locale, metrics.deadlock_steam_ok.load(Ordering::Relaxed)) {
+            (_, true) => "✅ Steam API",
+            (BotLocale::Ru, false) => "❌ Steam недоступен",
+            (BotLocale::En, false) => "❌ Steam unreachable",
         }
     };
 

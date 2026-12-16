@@ -2359,7 +2359,6 @@ dependencies = [
  "dotenvy",
  "poise",
  "reqwest 0.13.1",
- "roxmltree",
  "rustls 0.23.48",
  "serde",
  "serde_json",
@@ -2999,15 +2998,6 @@ dependencies = [
  "crossbeam-utils",
  "portable-atomic",
  "portable-atomic-util",
-]
-
-[[package]]
-name = "roxmltree"
-version = "0.21.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
-dependencies = [
- "memchr",
 ]
 
 [[package]]
