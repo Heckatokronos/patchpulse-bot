@@ -1,7 +1,7 @@
 use crate::discord::tts::{
-    leave_voice_channel, speak_text_for_user, stop_playback_for_user, TtsVoice,
+    TtsVoice, leave_voice_channel, speak_text_for_user, stop_playback_for_user,
 };
-use crate::discord::{resolve_ctx_locale, Context};
+use crate::discord::{Context, resolve_ctx_locale};
 use crate::error::BotError;
 use crate::storage::BotLocale;
 

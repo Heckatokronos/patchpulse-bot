@@ -1,7 +1,7 @@
 use crate::discord::Context;
 use crate::error::Result;
 use crate::providers::text::truncate_with_ellipsis;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use serenity::all::{ChannelId, ComponentInteraction, Http, Message, RoleId};
 
 /// Флаг Discord MessageFlags::IS_COMPONENTS_V2 (1 << 15).

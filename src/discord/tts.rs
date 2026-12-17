@@ -9,14 +9,15 @@ use songbird::input::{AsyncAdapterStream, AsyncReadOnlySource, AudioStream, Inpu
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::mem::DropGuard;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio::time::interval;
 use tracing::{info, warn};
 
@@ -31,12 +32,12 @@ const SAME_SPEAKER_COOLDOWN_SECS: u64 = 20;
 
 static FALLBACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempFileGuard(PathBuf);
+fn remove_temp_file(path: PathBuf) {
+    let _ = std::fs::remove_file(path);
+}
 
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+fn temp_file_guard(path: PathBuf) -> DropGuard<PathBuf, fn(PathBuf)> {
+    DropGuard::new(path, remove_temp_file)
 }
 
 /// Очищает встроенную очередь Songbird и останавливает текущее воспроизведение.
@@ -59,10 +60,10 @@ impl AudioRamCache {
         if self.entries.contains_key(&key) {
             return;
         }
-        if self.order.len() >= MAX_RAM_CACHE_ITEMS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            }
+        if self.order.len() >= MAX_RAM_CACHE_ITEMS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
         }
         self.order.push_back(key);
         self.entries.insert(key, data);
@@ -355,7 +356,9 @@ pub async fn leave_if_channel_empty(ctx: &Context, tracker: &VoiceTracker, guild
                     match manager.remove(guild_id).await {
                         Ok(()) => {
                             tracker.remove(guild_id).await;
-                            info!("Автовыход из голосового канала на сервере {guild_id}: все участники вышли.");
+                            info!(
+                                "Автовыход из голосового канала на сервере {guild_id}: все участники вышли."
+                            );
                         }
                         Err(e) => {
                             warn!("Не удалось выйти из пустого войса на сервере {guild_id}: {e}");
@@ -546,20 +549,20 @@ fn normalize_tts_text(raw: &str) -> String {
         let mut i = 0;
 
         while i < chars.len() {
-            if chars[i] == '<' {
-                if let Some(end_offset) = chars[i..].iter().position(|&c| c == '>') {
-                    let tag: String = chars[i + 1..i + end_offset].iter().collect();
-                    if let Some(rest) = tag.strip_prefix(':').or_else(|| tag.strip_prefix("a:")) {
-                        if let Some((name, _id)) = rest.split_once(':') {
-                            out.push_str(&name.replace('_', " "));
-                        }
-                        i += end_offset + 1;
-                        continue;
+            if chars[i] == '<'
+                && let Some(end_offset) = chars[i..].iter().position(|&c| c == '>')
+            {
+                let tag: String = chars[i + 1..i + end_offset].iter().collect();
+                if let Some(rest) = tag.strip_prefix(':').or_else(|| tag.strip_prefix("a:")) {
+                    if let Some((name, _id)) = rest.split_once(':') {
+                        out.push_str(&name.replace('_', " "));
                     }
-                    if tag.starts_with('@') || tag.starts_with('#') {
-                        i += end_offset + 1;
-                        continue;
-                    }
+                    i += end_offset + 1;
+                    continue;
+                }
+                if tag.starts_with('@') || tag.starts_with('#') {
+                    i += end_offset + 1;
+                    continue;
                 }
             }
             out.push(chars[i]);
@@ -592,17 +595,17 @@ fn normalize_tts_text(raw: &str) -> String {
 }
 
 async fn resolve_speaker_name(ctx: &Context, guild_id: GuildId, user_id: UserId) -> String {
-    if let Some(guild) = ctx.cache.guild(guild_id) {
-        if let Some(member) = guild.members.get(&user_id) {
-            let candidate = member
-                .nick
-                .as_deref()
-                .or(member.user.global_name.as_deref())
-                .unwrap_or(&member.user.name);
-            let clean = sanitize_speaker_name(candidate);
-            if !clean.is_empty() {
-                return clean;
-            }
+    if let Some(guild) = ctx.cache.guild(guild_id)
+        && let Some(member) = guild.members.get(&user_id)
+    {
+        let candidate = member
+            .nick
+            .as_deref()
+            .or(member.user.global_name.as_deref())
+            .unwrap_or(&member.user.name);
+        let clean = sanitize_speaker_name(candidate);
+        if !clean.is_empty() {
+            return clean;
         }
     }
 
@@ -669,15 +672,16 @@ async fn synth_via_cli(
         .unwrap_or_default()
         .as_nanos();
     let seq = FALLBACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let out_path = std::env::temp_dir().join(format!("patchpulse_tts_fallback_{ts}_{seq}.mp3"));
-    let _cleanup_guard = TempFileGuard(out_path.clone());
+    let out_path = temp_file_guard(
+        std::env::temp_dir().join(format!("patchpulse_tts_fallback_{ts}_{seq}.mp3")),
+    );
 
     let mut cmd = Command::new(bin);
     cmd.arg(format!("--voice={voice}"))
         .arg(format!("--rate={rate}"))
         .arg(format!("--text={text}"))
         .arg("--write-media")
-        .arg(&out_path)
+        .arg(&*out_path)
         .kill_on_drop(true);
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
@@ -686,14 +690,14 @@ async fn synth_via_cli(
         .map_err(|e| format!("Не удалось запустить {bin}: {e}"))?;
 
     if !output.status.success() {
-        let _ = fs::remove_file(&out_path).await;
+        let _ = fs::remove_file(&*out_path).await;
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
 
-    let data = fs::read(&out_path)
+    let data = fs::read(&*out_path)
         .await
         .map_err(|e| format!("Ошибка чтения аудио: {e}"))?;
-    let _ = fs::remove_file(&out_path).await;
+    let _ = fs::remove_file(&*out_path).await;
     Ok(Bytes::from(data))
 }
 
@@ -723,10 +727,10 @@ async fn build_audio_input(
 
     for attempt in 0..2 {
         let attempt_key = cache_key(attempt_voice, &cfg.tts_rate, &attempt_text);
-        if attempt > 0 {
-            if let Some(cached) = tracker.audio_cache.read().await.get(attempt_key) {
-                return Ok(cached.into());
-            }
+        if attempt > 0
+            && let Some(cached) = tracker.audio_cache.read().await.get(attempt_key)
+        {
+            return Ok(cached.into());
         }
 
         // Отделяем сетевой таймаут заголовков/чанка от времени ожидания трека в очереди Songbird
@@ -960,12 +964,13 @@ pub async fn speak_text_for_user(
         .and_then(|g| g.voice_states.get(&bot_id).and_then(|vs| vs.channel_id));
     if let Some(existing_call) = manager.get(guild_id) {
         let queue_len = existing_call.lock().await.queue().len();
-        if let Some(current_ch) = bot_channel {
-            if current_ch != channel_id && queue_len > 0 {
-                return Err(BotError::Voice(format!(
-                    "Бот сейчас озвучивает в другом голосовом канале (<#{current_ch}>). Дождись окончания или останови озвучку."
-                )));
-            }
+        if let Some(current_ch) = bot_channel
+            && current_ch != channel_id
+            && queue_len > 0
+        {
+            return Err(BotError::Voice(format!(
+                "Бот сейчас озвучивает в другом голосовом канале (<#{current_ch}>). Дождись окончания или останови озвучку."
+            )));
         }
         if queue_len >= MAX_TTS_QUEUE_LEN {
             return Err(BotError::Voice(format!(
@@ -1028,12 +1033,12 @@ pub async fn speak_text_for_user(
 
     {
         let mut call = call_lock.lock().await;
-        if let Some(actual_ch) = call.current_channel() {
-            if actual_ch.0.get() != channel_id.get() {
-                return Err(BotError::Voice(
-                    "Голосовой канал бота изменился во время подготовки озвучки.".into(),
-                ));
-            }
+        if let Some(actual_ch) = call.current_channel()
+            && actual_ch.0.get() != channel_id.get()
+        {
+            return Err(BotError::Voice(
+                "Голосовой канал бота изменился во время подготовки озвучки.".into(),
+            ));
         }
         call.set_bitrate(songbird::driver::Bitrate::Max);
         call.enqueue_input(audio_input).await;
@@ -1059,13 +1064,12 @@ pub async fn stop_playback_for_user(
         .cache
         .guild(guild_id)
         .and_then(|g| g.voice_states.get(&bot_id).and_then(|vs| vs.channel_id));
-    if let Some(bot_ch) = bot_channel {
-        if bot_ch != user_channel_id {
-            return Err(BotError::Voice(
-                "Нужно находиться в одном голосовом канале с ботом, чтобы остановить озвучку."
-                    .into(),
-            ));
-        }
+    if let Some(bot_ch) = bot_channel
+        && bot_ch != user_channel_id
+    {
+        return Err(BotError::Voice(
+            "Нужно находиться в одном голосовом канале с ботом, чтобы остановить озвучку.".into(),
+        ));
     }
 
     // Сначала отменяем все синтезы в полёте, затем очищаем встроенную очередь Songbird
@@ -1144,7 +1148,7 @@ mod tests {
         std::fs::write(&path, b"tmp").unwrap();
         assert!(path.exists());
         {
-            let _guard = TempFileGuard(path.clone());
+            let _guard = temp_file_guard(path.clone());
         }
         assert!(!path.exists());
     }

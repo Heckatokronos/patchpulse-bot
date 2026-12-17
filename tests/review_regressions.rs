@@ -12,39 +12,34 @@ use serenity::all::{ChannelId, GuildId, MessageId, UserId};
 use serenity::http::HttpBuilder;
 use songbird::input::{Input, RawAdapter};
 use std::io::Cursor;
+use std::mem::DropGuard;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn create() -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "patchpulse-review-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
+fn cleanup_scratch_dir(dir: PathBuf) {
+    let _ = std::fs::remove_dir_all(dir);
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn scratch_dir() -> DropGuard<PathBuf, fn(PathBuf)> {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "patchpulse-review-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    DropGuard::new(dir, cleanup_scratch_dir)
 }
 
 #[tokio::test]
 async fn failed_setup_must_leave_previous_settings_active() {
-    let tmp = Scratch::create();
-    let path = tmp.0.join("state.json");
+    let tmp = scratch_dir();
+    let path = tmp.join("state.json");
     let store = StateStore::load(&path).await;
     let guild = GuildId::new(1);
     let old = Some(ChannelId::new(101));
@@ -53,7 +48,7 @@ async fn failed_setup_must_leave_previous_settings_active() {
         .await
         .unwrap();
     // Занимаем путь временного файла каталогом, чтобы запись предсказуемо завершилась ошибкой.
-    std::fs::create_dir(tmp.0.join("state.json.tmp")).unwrap();
+    std::fs::create_dir(tmp.join("state.json.tmp")).unwrap();
     let result = store
         .update_guild_settings(guild, |s| s.lol_channel = Some(ChannelId::new(202)))
         .await;
@@ -68,13 +63,13 @@ async fn failed_setup_must_leave_previous_settings_active() {
 
 #[tokio::test]
 async fn failed_seen_marker_must_not_become_durable_on_an_unrelated_write() {
-    let tmp = Scratch::create();
-    let path = tmp.0.join("state.json");
+    let tmp = scratch_dir();
+    let path = tmp.join("state.json");
     let store = StateStore::load(&path).await;
     let guild = GuildId::new(1);
-    std::fs::create_dir(tmp.0.join("state.json.tmp")).unwrap();
+    std::fs::create_dir(tmp.join("state.json.tmp")).unwrap();
     assert!(store.mark_news_seen(guild, "article".into()).await.is_err());
-    std::fs::remove_dir(tmp.0.join("state.json.tmp")).unwrap();
+    std::fs::remove_dir(tmp.join("state.json.tmp")).unwrap();
     store
         .set_user_voice(UserId::new(1), "ru-RU-DmitryNeural".into())
         .await
@@ -89,15 +84,15 @@ async fn failed_seen_marker_must_not_become_durable_on_an_unrelated_write() {
 
 #[tokio::test]
 async fn invalid_utf8_must_survive_or_be_backed_up() {
-    let tmp = Scratch::create();
-    let path = tmp.0.join("state.json");
+    let tmp = scratch_dir();
+    let path = tmp.join("state.json");
     let raw = b"{\"guilds\":{}\xff";
     std::fs::write(&path, raw).unwrap();
     let store = StateStore::load(&path).await;
     let _ = store
         .set_user_voice(UserId::new(1), "ru-RU-DmitryNeural".into())
         .await;
-    let preserved = std::fs::read_dir(&tmp.0)
+    let preserved = std::fs::read_dir(&*tmp)
         .unwrap()
         .flatten()
         .any(|item| std::fs::read(item.path()).is_ok_and(|v| v == raw));
@@ -109,8 +104,8 @@ async fn invalid_utf8_must_survive_or_be_backed_up() {
 
 #[tokio::test]
 async fn remove_guild_deletes_persisted_settings() {
-    let tmp = Scratch::create();
-    let path = tmp.0.join("state.json");
+    let tmp = scratch_dir();
+    let path = tmp.join("state.json");
     let store = StateStore::load(&path).await;
     let guild = GuildId::new(42);
     store
@@ -119,11 +114,13 @@ async fn remove_guild_deletes_persisted_settings() {
         .unwrap();
     assert!(store.remove_guild(guild).await.unwrap());
     assert!(store.guild_settings(guild).await.is_none());
-    assert!(StateStore::load(&path)
-        .await
-        .guild_settings(guild)
-        .await
-        .is_none());
+    assert!(
+        StateStore::load(&path)
+            .await
+            .guild_settings(guild)
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -249,8 +246,8 @@ async fn clash_retry_must_not_create_a_second_event() {
         }
     });
 
-    let tmp = Scratch::create();
-    let store = StateStore::load(tmp.0.join("state.json")).await;
+    let tmp = scratch_dir();
+    let store = StateStore::load(tmp.join("state.json")).await;
     let guild = GuildId::new(1);
     let settings = GuildSettings {
         clash_voice_channel: Some(ChannelId::new(2)),
@@ -263,7 +260,7 @@ async fn clash_retry_must_not_create_a_second_event() {
         registration_time: Utc::now(),
         start_time: Utc::now() + Span::hours(1),
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = HttpBuilder::new("local-fixture")
         .ratelimiter_disabled(true)
         .proxy(endpoint)
@@ -327,8 +324,8 @@ async fn parallel_news_delivery_sends_single_post() {
         }
     });
 
-    let tmp = Scratch::create();
-    let store = Arc::new(StateStore::load(tmp.0.join("state.json")).await);
+    let tmp = scratch_dir();
+    let store = Arc::new(StateStore::load(tmp.join("state.json")).await);
     let guild = GuildId::new(1);
     store
         .update_guild_settings(guild, |s| s.cs2_channel = Some(ChannelId::new(3)))
@@ -347,7 +344,7 @@ async fn parallel_news_delivery_sends_single_post() {
         image_url: None,
     }];
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = Arc::new(
         HttpBuilder::new("local-fixture")
             .ratelimiter_disabled(true)
@@ -369,8 +366,8 @@ async fn parallel_news_delivery_sends_single_post() {
 
 #[tokio::test]
 async fn lfg_v2_card_survives_restart_via_state_store() {
-    let tmp = Scratch::create();
-    let path = tmp.0.join("state.json");
+    let tmp = scratch_dir();
+    let path = tmp.join("state.json");
     let store = StateStore::load(&path).await;
     let interactions = InteractionStore::new();
     let msg_id = MessageId::new(777_001);
@@ -403,8 +400,8 @@ async fn lfg_v2_card_survives_restart_via_state_store() {
 
 #[tokio::test]
 async fn per_game_reset_clears_steam_externalpost_only_for_target_game() {
-    let tmp = Scratch::create();
-    let store = StateStore::load(tmp.0.join("state.json")).await;
+    let tmp = scratch_dir();
+    let store = StateStore::load(tmp.join("state.json")).await;
     let guild = GuildId::new(1);
 
     let cs2_url =
@@ -484,10 +481,10 @@ async fn unflushed_clash_event_prevents_duplicate_on_disk_failure() {
         }
     });
 
-    let tmp = Scratch::create();
-    let store = StateStore::load(tmp.0.join("state.json")).await;
+    let tmp = scratch_dir();
+    let store = StateStore::load(tmp.join("state.json")).await;
     // Ломаем запись state.json, имитируя сбой диска сразу после создания события в Discord
-    std::fs::create_dir(tmp.0.join("state.json.tmp")).unwrap();
+    std::fs::create_dir(tmp.join("state.json.tmp")).unwrap();
 
     let guild = GuildId::new(1);
     let settings = GuildSettings {
@@ -501,7 +498,7 @@ async fn unflushed_clash_event_prevents_duplicate_on_disk_failure() {
         registration_time: Utc::now(),
         start_time: Utc::now() + Span::hours(1),
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = HttpBuilder::new("local-fixture")
         .ratelimiter_disabled(true)
         .proxy(endpoint)

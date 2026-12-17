@@ -130,35 +130,35 @@ fn extract_articles(val: &Value, game: Game, base_origin: &str, out: &mut Vec<Ne
             if let (Some(title), Some(rel_url)) = (
                 map.get("title").and_then(|v| v.as_str()),
                 val.pointer("/action/payload/url").and_then(|v| v.as_str()),
-            ) {
-                if rel_url.contains("/news/") && !title.is_empty() {
-                    let full_url = if rel_url.starts_with("http") {
-                        rel_url.to_string()
-                    } else {
-                        format!("{base_origin}{rel_url}")
-                    };
+            ) && rel_url.contains("/news/")
+                && !title.is_empty()
+            {
+                let full_url = if rel_url.starts_with("http") {
+                    rel_url.to_string()
+                } else {
+                    format!("{base_origin}{rel_url}")
+                };
 
-                    let desc = map
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| val.pointer("/description/body").and_then(|v| v.as_str()))
-                        .unwrap_or("");
+                let desc = map
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| val.pointer("/description/body").and_then(|v| v.as_str()))
+                    .unwrap_or("");
 
-                    if !out.iter().any(|a| a.url == full_url) {
-                        let cleaned = clean_rich_text(desc, 900, false, true);
-                        out.push(NewsArticle {
-                            game,
-                            category: NewsCategory::from_title_and_url(title, &full_url),
-                            url: full_url,
-                            title: title.to_string(),
-                            description: cleaned.clone(),
-                            full_description: cleaned,
-                            image_url: val
-                                .pointer("/media/url")
-                                .and_then(|v| v.as_str())
-                                .map(String::from),
-                        });
-                    }
+                if !out.iter().any(|a| a.url == full_url) {
+                    let cleaned = clean_rich_text(desc, 900, false, true);
+                    out.push(NewsArticle {
+                        game,
+                        category: NewsCategory::from_title_and_url(title, &full_url),
+                        url: full_url,
+                        title: title.to_string(),
+                        description: cleaned.clone(),
+                        full_description: cleaned,
+                        image_url: val
+                            .pointer("/media/url")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
+                    });
                 }
             }
             for v in map.values() {
@@ -228,10 +228,11 @@ fn collect_body_html(val: &Value, out: &mut Vec<String>) {
             if is_non_article_blade(map) {
                 return;
             }
-            if let Some(body) = map.get("body").and_then(|v| v.as_str()) {
-                if (body.contains("<p") || body.contains("<li")) && !is_ui_boilerplate(body) {
-                    out.push(body.to_string());
-                }
+            if let Some(body) = map.get("body").and_then(|v| v.as_str())
+                && (body.contains("<p") || body.contains("<li"))
+                && !is_ui_boilerplate(body)
+            {
+                out.push(body.to_string());
             }
             for (k, v) in map {
                 if !is_non_article_key(k) {
@@ -267,15 +268,14 @@ fn extract_meta_description(html: &str) -> Option<String> {
 pub fn extract_lol_patch_number(title: &str, url: &str) -> Option<String> {
     for token in title.split(|c: char| !c.is_ascii_digit() && c != '.') {
         let trimmed = token.trim_matches('.');
-        if let Some((major, minor)) = trimmed.split_once('.') {
-            if !minor.contains('.')
-                && (1..=2).contains(&major.len())
-                && (1..=2).contains(&minor.len())
-                && major.parse::<u32>().is_ok_and(|m| m >= 10)
-                && minor.parse::<u32>().is_ok_and(|n| n > 0)
-            {
-                return Some(format!("{major}.{minor}"));
-            }
+        if let Some((major, minor)) = trimmed.split_once('.')
+            && !minor.contains('.')
+            && (1..=2).contains(&major.len())
+            && (1..=2).contains(&minor.len())
+            && major.parse::<u32>().is_ok_and(|m| m >= 10)
+            && minor.parse::<u32>().is_ok_and(|n| n > 0)
+        {
+            return Some(format!("{major}.{minor}"));
         }
     }
 
@@ -283,16 +283,15 @@ pub fn extract_lol_patch_number(title: &str, url: &str) -> Option<String> {
     if let Some(pos) = lower_url.find("patch-") {
         let rest = &lower_url[pos + 6..];
         let mut parts = rest.split('-');
-        if let (Some(major), Some(minor)) = (parts.next(), parts.next()) {
-            if (1..=2).contains(&major.len())
-                && (1..=2).contains(&minor.len())
-                && major.chars().all(|c| c.is_ascii_digit())
-                && minor.chars().all(|c| c.is_ascii_digit())
-                && major.parse::<u32>().is_ok_and(|m| m >= 10)
-                && minor.parse::<u32>().is_ok_and(|n| n > 0)
-            {
-                return Some(format!("{major}.{minor}"));
-            }
+        if let (Some(major), Some(minor)) = (parts.next(), parts.next())
+            && (1..=2).contains(&major.len())
+            && (1..=2).contains(&minor.len())
+            && major.chars().all(|c| c.is_ascii_digit())
+            && minor.chars().all(|c| c.is_ascii_digit())
+            && major.parse::<u32>().is_ok_and(|m| m >= 10)
+            && minor.parse::<u32>().is_ok_and(|n| n > 0)
+        {
+            return Some(format!("{major}.{minor}"));
         }
     }
 
@@ -303,15 +302,14 @@ pub fn extract_lol_patch_number(title: &str, url: &str) -> Option<String> {
 pub fn extract_valorant_patch_number(title: &str, url: &str) -> Option<String> {
     for token in title.split(|c: char| !c.is_ascii_digit() && c != '.') {
         let trimmed = token.trim_matches('.');
-        if let Some((major, minor)) = trimmed.split_once('.') {
-            if !minor.contains('.')
-                && (1..=2).contains(&major.len())
-                && (1..=2).contains(&minor.len())
-                && major.parse::<u32>().is_ok_and(|m| (1..=40).contains(&m))
-                && minor.parse::<u32>().is_ok()
-            {
-                return Some(format!("{major}.{minor}"));
-            }
+        if let Some((major, minor)) = trimmed.split_once('.')
+            && !minor.contains('.')
+            && (1..=2).contains(&major.len())
+            && (1..=2).contains(&minor.len())
+            && major.parse::<u32>().is_ok_and(|m| (1..=40).contains(&m))
+            && minor.parse::<u32>().is_ok()
+        {
+            return Some(format!("{major}.{minor}"));
         }
     }
 
@@ -319,14 +317,13 @@ pub fn extract_valorant_patch_number(title: &str, url: &str) -> Option<String> {
     if let Some(pos) = lower_url.find("patch-notes-") {
         let rest = &lower_url[pos + 12..];
         let mut parts = rest.split(['-', '/', '?', '#']);
-        if let (Some(major), Some(minor)) = (parts.next(), parts.next()) {
-            if (1..=2).contains(&major.len())
-                && (1..=2).contains(&minor.len())
-                && major.chars().all(|c| c.is_ascii_digit())
-                && minor.chars().all(|c| c.is_ascii_digit())
-            {
-                return Some(format!("{major}.{minor}"));
-            }
+        if let (Some(major), Some(minor)) = (parts.next(), parts.next())
+            && (1..=2).contains(&major.len())
+            && (1..=2).contains(&minor.len())
+            && major.chars().all(|c| c.is_ascii_digit())
+            && minor.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(format!("{major}.{minor}"));
         }
     }
 

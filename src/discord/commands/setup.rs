@@ -1,4 +1,4 @@
-use crate::discord::{resolve_ctx_locale, Context};
+use crate::discord::{Context, resolve_ctx_locale};
 use crate::error::BotError;
 use crate::models::Game;
 use crate::storage::{BotLocale, LolNewsFilter};
@@ -46,12 +46,16 @@ pub async fn language(
         .await?;
 
     let msg = match next_locale {
-        BotLocale::En => "✅ Server language set to **English** (`en-us`).\n\
+        BotLocale::En => {
+            "✅ Server language set to **English** (`en-us`).\n\
             All bot replies, Riot server status, champion rotations, and future localized game news will be in English.\n\
-            -# Tip: run `/news game:League of Legends reset_cache:True` if you want to repost the latest articles right away.",
-        BotLocale::Ru => "✅ Язык сервера переключён на **Русский** (`ru-ru`).\n\
+            -# Tip: run `/news game:League of Legends reset_cache:True` if you want to repost the latest articles right away."
+        }
+        BotLocale::Ru => {
+            "✅ Язык сервера переключён на **Русский** (`ru-ru`).\n\
             Ответы бота, статус серверов Riot, ротация чемпионов и локализованные новости игр теперь будут на русском.\n\
-            -# Подсказка: выполните `/news game:League of Legends reset_cache:True`, чтобы сразу перевыгрузить свежие новости на русском.",
+            -# Подсказка: выполните `/news game:League of Legends reset_cache:True`, чтобы сразу перевыгрузить свежие новости на русском."
+        }
     };
 
     ctx.say(msg).await?;

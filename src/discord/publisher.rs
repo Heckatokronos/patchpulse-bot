@@ -1,6 +1,6 @@
 use super::components_v2::{
-    action_row, button_action, button_link, container, media_gallery, section,
-    send_v2_channel_message, separator, text_display, V2ButtonStyle,
+    V2ButtonStyle, action_row, button_action, button_link, container, media_gallery, section,
+    send_v2_channel_message, separator, text_display,
 };
 use super::interactions::{InteractionStore, READ_ARTICLE_PREFIX};
 use crate::error::{BotError, Result};
@@ -346,7 +346,9 @@ impl<'a> DiscordPublisher<'a> {
                                 })
                                 .await
                             {
-                                error!("Не удалось обновить время Clash в state.json для {guild_id}: {e}");
+                                error!(
+                                    "Не удалось обновить время Clash в state.json для {guild_id}: {e}"
+                                );
                             }
                         }
                         Err(e) => {
@@ -360,37 +362,37 @@ impl<'a> DiscordPublisher<'a> {
             }
         }
 
-        if let Some(text_channel) = settings.lol_channel {
-            if !state.text_announced {
-                match self
-                    .send_clash_announcement(text_channel, settings.clash_role, event, locale)
-                    .await
-                {
-                    Ok(()) => {
-                        info!(
-                            "Опубликован анонс {} на сервере {guild_id}",
-                            event.cup_title
-                        );
-                        if let Err(e) = store
-                            .update_clash_phase_state(guild_id, event.phase_id, |s| {
-                                s.text_announced = true;
-                                s.start_time_unix = start_unix;
-                                s.cup_title = event.cup_title.clone();
-                                s.cancelled = false;
-                            })
-                            .await
-                        {
-                            store
-                                .record_unflushed_clash_announced(guild_id, event.phase_id)
-                                .await;
-                            error!("Не удалось отметить анонс Clash для {guild_id}: {e}");
-                        }
+        if let Some(text_channel) = settings.lol_channel
+            && !state.text_announced
+        {
+            match self
+                .send_clash_announcement(text_channel, settings.clash_role, event, locale)
+                .await
+            {
+                Ok(()) => {
+                    info!(
+                        "Опубликован анонс {} на сервере {guild_id}",
+                        event.cup_title
+                    );
+                    if let Err(e) = store
+                        .update_clash_phase_state(guild_id, event.phase_id, |s| {
+                            s.text_announced = true;
+                            s.start_time_unix = start_unix;
+                            s.cup_title = event.cup_title.clone();
+                            s.cancelled = false;
+                        })
+                        .await
+                    {
+                        store
+                            .record_unflushed_clash_announced(guild_id, event.phase_id)
+                            .await;
+                        error!("Не удалось отметить анонс Clash для {guild_id}: {e}");
                     }
-                    Err(e) => {
-                        error!("Ошибка отправки текстового анонса Clash для {guild_id}: {e}");
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
+                }
+                Err(e) => {
+                    error!("Ошибка отправки текстового анонса Clash для {guild_id}: {e}");
+                    if first_err.is_none() {
+                        first_err = Some(e);
                     }
                 }
             }
@@ -560,10 +562,10 @@ impl<'a> DiscordPublisher<'a> {
         }
 
         let mut card_children = Vec::new();
-        if let Some(img) = &article.image_url {
-            if img.starts_with("http://") || img.starts_with("https://") {
-                card_children.push(media_gallery(vec![img.clone()]));
-            }
+        if let Some(img) = &article.image_url
+            && (img.starts_with("http://") || img.starts_with("https://"))
+        {
+            card_children.push(media_gallery(vec![img.clone()]));
         }
 
         card_children.push(text_display(format!(
@@ -607,11 +609,11 @@ impl<'a> DiscordPublisher<'a> {
         let card = container(color, card_children);
         let mut components = Vec::new();
         let mut allowed_roles = Vec::new();
-        if article.category.is_major_patch() {
-            if let Some(role_id) = settings.patch_role {
-                components.push(text_display(format!("<@&{role_id}>")));
-                allowed_roles.push(role_id);
-            }
+        if article.category.is_major_patch()
+            && let Some(role_id) = settings.patch_role
+        {
+            components.push(text_display(format!("<@&{role_id}>")));
+            allowed_roles.push(role_id);
         }
         components.push(card);
 

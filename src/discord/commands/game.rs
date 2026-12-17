@@ -1,5 +1,5 @@
 use crate::discord::commands::setup::LolFilterChoice;
-use crate::discord::{resolve_ctx_locale, Context};
+use crate::discord::{Context, resolve_ctx_locale};
 use crate::error::BotError;
 use crate::models::Game;
 use crate::storage::{BotLocale, LolNewsFilter};

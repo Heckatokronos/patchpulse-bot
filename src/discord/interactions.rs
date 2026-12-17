@@ -1,8 +1,8 @@
 use super::commands::diagnostics::{build_health_v2_components, build_status_v2_components};
 use super::components_v2::{
-    action_row, button_action, button_link, container, defer_v2_update,
+    V2ButtonStyle, action_row, button_action, button_link, container, defer_v2_update,
     edit_v2_interaction_response, respond_v2_message, respond_v2_update, section, separator,
-    text_display, V2ButtonStyle,
+    text_display,
 };
 use crate::error::Result;
 use crate::models::BotMetrics;
@@ -96,10 +96,10 @@ impl InteractionStore {
             suffix += 1;
         }
 
-        if guard.order.len() >= MAX_FULL_ARTICLES {
-            if let Some(old) = guard.order.pop_front() {
-                guard.map.remove(&old);
-            }
+        if guard.order.len() >= MAX_FULL_ARTICLES
+            && let Some(old) = guard.order.pop_front()
+        {
+            guard.map.remove(&old);
         }
         guard.order.push_back(id.clone());
         guard.map.insert(
@@ -205,10 +205,10 @@ impl InteractionStore {
     async fn set_lfg_card(&self, message_id: MessageId, card: LfgCardState) {
         let mut guard = self.lfg_states.write().await;
         if !guard.map.contains_key(&message_id) {
-            if guard.order.len() >= MAX_LFG_MESSAGES {
-                if let Some(old) = guard.order.pop_front() {
-                    guard.map.remove(&old);
-                }
+            if guard.order.len() >= MAX_LFG_MESSAGES
+                && let Some(old) = guard.order.pop_front()
+            {
+                guard.map.remove(&old);
             }
             guard.order.push_back(message_id);
         }
@@ -408,11 +408,11 @@ pub fn build_lfg_components() -> Vec<CreateActionRow> {
             .style(ButtonStyle::Secondary),
     ]);
 
-    let row2 = CreateActionRow::Buttons(vec![CreateButton::new(format!(
-        "{LFG_PREFIX}{LFG_ACTION_LEAVE}"
-    ))
-    .label("Покинуть состав")
-    .style(ButtonStyle::Danger)]);
+    let row2 = CreateActionRow::Buttons(vec![
+        CreateButton::new(format!("{LFG_PREFIX}{LFG_ACTION_LEAVE}"))
+            .label("Покинуть состав")
+            .style(ButtonStyle::Danger),
+    ]);
 
     vec![row1, row2]
 }
@@ -422,16 +422,15 @@ fn parse_slots_from_description(desc: &str) -> HashMap<ClashRole, UserId> {
     for line in desc.lines() {
         for role in ClashRole::ALL {
             let prefix = format!("**{}:** ", role.label());
-            if let Some(rest) = line.strip_prefix(&prefix) {
-                if let Some(id_str) = rest
+            if let Some(rest) = line.strip_prefix(&prefix)
+                && let Some(id_str) = rest
                     .trim()
                     .strip_prefix("<@")
                     .and_then(|s| s.strip_suffix('>'))
-                {
-                    let clean_id = id_str.trim_start_matches('!');
-                    if let Ok(uid) = clean_id.parse::<u64>() {
-                        slots.insert(role, UserId::new(uid));
-                    }
+            {
+                let clean_id = id_str.trim_start_matches('!');
+                if let Ok(uid) = clean_id.parse::<u64>() {
+                    slots.insert(role, UserId::new(uid));
                 }
             }
         }
@@ -518,18 +517,22 @@ pub async fn handle_component_interaction(
                     separator(true, 1),
                     text_display(body),
                 ];
-                if let Some(url) = article.url {
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        inner.push(separator(true, 1));
-                        inner.push(action_row(vec![button_link(&url, open_label)]));
-                    }
+                if let Some(url) = article.url
+                    && (url.starts_with("http://") || url.starts_with("https://"))
+                {
+                    inner.push(separator(true, 1));
+                    inner.push(action_row(vec![button_link(&url, open_label)]));
                 }
                 vec![container(0x5865F2, inner)]
             }
             None => {
                 let evicted_msg = match locale {
-                    BotLocale::Ru => "Предпросмотр этой публикации уже вытеснен из кэша памяти - откройте ссылку на оригинал.",
-                    BotLocale::En => "This article preview was evicted from memory cache - please use the source link.",
+                    BotLocale::Ru => {
+                        "Предпросмотр этой публикации уже вытеснен из кэша памяти - откройте ссылку на оригинал."
+                    }
+                    BotLocale::En => {
+                        "This article preview was evicted from memory cache - please use the source link."
+                    }
                 };
                 vec![container(0x5865F2, vec![text_display(evicted_msg)])]
             }
@@ -607,8 +610,12 @@ pub async fn handle_component_interaction(
         // Новая Components V2 карточка LFG (с восстановлением из state.json после перезапуска)
         let Some(mut card) = store.load_lfg_card_durable(state_store, msg_id).await else {
             let expired_msg = match locale {
-                BotLocale::Ru => "Эта карточка сбора команды уже вытеснена из истории - создайте новую через `/clash_lfg`.",
-                BotLocale::En => "This LFG card has expired from history - please create a new one with `/clash_lfg`.",
+                BotLocale::Ru => {
+                    "Эта карточка сбора команды уже вытеснена из истории - создайте новую через `/clash_lfg`."
+                }
+                BotLocale::En => {
+                    "This LFG card has expired from history - please create a new one with `/clash_lfg`."
+                }
             };
             interaction
                 .create_response(

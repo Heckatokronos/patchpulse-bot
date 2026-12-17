@@ -1,17 +1,17 @@
 use patchpulse_bot::api::{self, PublicSnapshot};
-use patchpulse_bot::config::{Config, APP_VERSION};
+use patchpulse_bot::config::{APP_VERSION, Config};
 use patchpulse_bot::discord::interactions::InteractionStore;
 use patchpulse_bot::discord::publisher::NewsDeliveryGate;
 use patchpulse_bot::discord::tts::VoiceTracker;
-use patchpulse_bot::discord::{build_framework, AppState, ComponentHandler};
+use patchpulse_bot::discord::{AppState, ComponentHandler, build_framework};
 use patchpulse_bot::error;
 use patchpulse_bot::models::BotMetrics;
 use patchpulse_bot::providers::NewsProviders;
 use patchpulse_bot::storage;
 use patchpulse_bot::worker;
 use serenity::all::{ClientBuilder, GatewayIntents};
-use songbird::driver::MixMode;
 use songbird::SerenityInit;
+use songbird::driver::MixMode;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
@@ -19,8 +19,7 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() -> error::Result<()> {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
@@ -119,7 +118,7 @@ async fn main() -> error::Result<()> {
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm =
             signal(SignalKind::terminate()).expect("Не удалось подписаться на SIGTERM");
         tokio::select! {

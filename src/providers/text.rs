@@ -589,15 +589,16 @@ fn convert_bbcode_urls(input: &str) -> String {
 fn extract_steam_heading(line: &str) -> Option<String> {
     if let Some(rest) = line.strip_prefix("### ") {
         let mut title = rest.trim();
-        if let Some(unbolded) = title.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
-            if !unbolded.contains("**") {
-                title = unbolded.trim();
-            }
+        if let Some(unbolded) = title.strip_prefix("**").and_then(|s| s.strip_suffix("**"))
+            && !unbolded.contains("**")
+        {
+            title = unbolded.trim();
         }
-        if let Some(unbracketed) = title.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if !unbracketed.contains('[') && !unbracketed.contains(']') {
-                title = unbracketed.trim();
-            }
+        if let Some(unbracketed) = title.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            && !unbracketed.contains('[')
+            && !unbracketed.contains(']')
+        {
+            title = unbracketed.trim();
         }
         let title = title.trim_end_matches(':').trim();
         if !title.is_empty() {
@@ -897,13 +898,13 @@ pub fn format_steam_news_text(raw: &str, max_chars: usize) -> String {
                 }
 
                 if primary_count >= 2 {
-                    if let Some(last) = rendered.last() {
-                        if !matches!(
+                    if let Some(last) = rendered.last()
+                        && !matches!(
                             last,
                             RenderedSteamLine::Blank | RenderedSteamLine::SectionHeading(_)
-                        ) {
-                            rendered.push(RenderedSteamLine::Blank);
-                        }
+                        )
+                    {
+                        rendered.push(RenderedSteamLine::Blank);
                     }
                     rendered.push(RenderedSteamLine::GroupHeading(format!(
                         "**{group_label}**"

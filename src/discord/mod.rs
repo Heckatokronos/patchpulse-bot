@@ -18,7 +18,7 @@ use serenity::all::{
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
-use tokio::time::{interval, sleep, Duration, MissedTickBehavior};
+use tokio::time::{Duration, MissedTickBehavior, interval, sleep};
 use tracing::{error, info, warn};
 use tts::VoiceTracker;
 
@@ -203,8 +203,8 @@ impl EventHandler for ComponentHandler {
     }
 
     async fn interaction_create(&self, ctx: serenity::all::Context, interaction: Interaction) {
-        if let Interaction::Component(comp) = interaction {
-            if let Err(e) = interactions::handle_component_interaction(
+        if let Interaction::Component(comp) = interaction
+            && let Err(e) = interactions::handle_component_interaction(
                 &ctx,
                 &comp,
                 &self.interactions,
@@ -213,9 +213,8 @@ impl EventHandler for ComponentHandler {
                 &self.metrics,
             )
             .await
-            {
-                error!("Ошибка обработки нажатия кнопки: {e}");
-            }
+        {
+            error!("Ошибка обработки нажатия кнопки: {e}");
         }
     }
 }

@@ -1,10 +1,10 @@
 use crate::config::APP_VERSION;
 use crate::discord::components_v2::{
-    button_action, button_link, container, reply_v2_deferred, section, separator, text_display,
-    V2ButtonStyle,
+    V2ButtonStyle, button_action, button_link, container, reply_v2_deferred, section, separator,
+    text_display,
 };
 use crate::discord::interactions::{REFRESH_HEALTH_ID, REFRESH_STATUS_ID};
-use crate::discord::{resolve_ctx_locale, Context};
+use crate::discord::{Context, resolve_ctx_locale};
 use crate::error::BotError;
 use crate::models::{AlertSeverity, BotMetrics, StatusAlert};
 use crate::providers::riot::RiotClient;

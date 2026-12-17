@@ -12,8 +12,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
-use tokio::time::{timeout, Duration};
+use tokio::sync::{Semaphore, watch};
+use tokio::time::{Duration, timeout};
 use tracing::{error, info, warn};
 
 const MAX_REQUEST_BYTES: usize = 4096;
@@ -362,10 +362,10 @@ fn parse_query_locale(raw_target: &str) -> BotLocale {
         return BotLocale::En;
     };
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k.eq_ignore_ascii_case("locale") || k.eq_ignore_ascii_case("lang") {
-                return BotLocale::from_code(v);
-            }
+        if let Some((k, v)) = pair.split_once('=')
+            && (k.eq_ignore_ascii_case("locale") || k.eq_ignore_ascii_case("lang"))
+        {
+            return BotLocale::from_code(v);
         }
     }
     BotLocale::En
@@ -521,10 +521,10 @@ async fn handle_connection(
         if line.is_empty() {
             break;
         }
-        if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("x-internal-token") {
-                provided_token = Some(val.trim());
-            }
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("x-internal-token")
+        {
+            provided_token = Some(val.trim());
         }
     }
 

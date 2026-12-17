@@ -13,7 +13,7 @@ mod streamed_voice {
     const RESPONSE_SIZE: usize = 256 * 1024;
 
     async fn measure(delay: Duration) -> usize {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = format!("http://{}/tts", listener.local_addr().unwrap());
         let cfg = Config {
@@ -84,7 +84,7 @@ mod streamed_voice {
 
     #[tokio::test]
     async fn aborted_stream_is_not_cached() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = format!("http://{}/tts", listener.local_addr().unwrap());
         let cfg = Config {

@@ -4,16 +4,16 @@ use crate::discord::interactions::InteractionStore;
 use crate::discord::publisher::{DiscordPublisher, NewsDeliveryGate};
 use crate::error::BotError;
 use crate::models::{BotMetrics, Game, NewsArticle, NewsCategory};
-use crate::providers::riot::news::{extract_lol_patch_number, extract_valorant_patch_number};
 use crate::providers::NewsProviders;
+use crate::providers::riot::news::{extract_lol_patch_number, extract_valorant_patch_number};
 use crate::storage::{BotLocale, GuildSettings, StateStore};
 use chrono::{Duration, Utc};
 use serenity::all::{GuildId, Http};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::sync::watch;
-use tokio::time::{interval, Duration as TokioDuration, MissedTickBehavior};
+use tokio::time::{Duration as TokioDuration, MissedTickBehavior, interval};
 use tracing::{error, info, warn};
 
 fn truncate_status(prefix: &str, title: &str) -> String {
@@ -344,17 +344,15 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
     if any_riot_unauthorized && !pctx.metrics.riot_alert_sent.load(Ordering::Relaxed) {
         let mut delivered = false;
         for &guild_id in pctx.guilds.keys() {
-            if let Some(settings) = pctx.store.guild_settings(guild_id).await {
-                if let Some(ch) = settings.lol_channel {
-                    if pctx
-                        .publisher
-                        .publish_riot_key_alert(ch, settings.locale)
-                        .await
-                        .is_ok()
-                    {
-                        delivered = true;
-                    }
-                }
+            if let Some(settings) = pctx.store.guild_settings(guild_id).await
+                && let Some(ch) = settings.lol_channel
+                && pctx
+                    .publisher
+                    .publish_riot_key_alert(ch, settings.locale)
+                    .await
+                    .is_ok()
+            {
+                delivered = true;
             }
         }
         if delivered {
@@ -410,23 +408,22 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
             .read()
             .map(|p| !p.patches.contains_key(&Game::LeagueOfLegends))
             .unwrap_or(false)
+        && let Ok(ver) = riot.fetch_live_patch_version().await
     {
-        if let Ok(ver) = riot.fetch_live_patch_version().await {
-            pctx.metrics.update_presence(|p| {
-                p.patches
-                    .insert(Game::LeagueOfLegends, format!("📌 LoL: Data Dragon {ver}"));
-            });
-        }
+        pctx.metrics.update_presence(|p| {
+            p.patches
+                .insert(Game::LeagueOfLegends, format!("📌 LoL: Data Dragon {ver}"));
+        });
     }
 
-    if !any_riot_unauthorized && pctx.public_snapshot.rotation_is_stale(1800) {
-        if let Ok(rotations) = riot
+    if !any_riot_unauthorized
+        && pctx.public_snapshot.rotation_is_stale(1800)
+        && let Ok(rotations) = riot
             .fetch_champion_rotation_for_locales(&BotLocale::ALL)
             .await
-        {
-            for (loc, rot) in rotations {
-                pctx.public_snapshot.set_rotation_for_locale(loc, &rot);
-            }
+    {
+        for (loc, rot) in rotations {
+            pctx.public_snapshot.set_rotation_for_locale(loc, &rot);
         }
     }
 
@@ -576,17 +573,15 @@ async fn poll_steam_game(pctx: &PollContext<'_>, game: Game) -> bool {
                 .read()
                 .map(|p| !p.patches.contains_key(&game))
                 .unwrap_or(false)
-            {
-                if let Some(patch) = articles
+                && let Some(patch) = articles
                     .iter()
                     .find(|a| a.category == NewsCategory::PatchNotes)
-                {
-                    let prefix = format!("📌 {}: ", meta.short_name);
-                    let hint = truncate_status(&prefix, &patch.title);
-                    pctx.metrics.update_presence(|p| {
-                        p.patches.insert(game, hint);
-                    });
-                }
+            {
+                let prefix = format!("📌 {}: ", meta.short_name);
+                let hint = truncate_status(&prefix, &patch.title);
+                pctx.metrics.update_presence(|p| {
+                    p.patches.insert(game, hint);
+                });
             }
 
             pctx.deliver_to_guilds(game, &articles).await;

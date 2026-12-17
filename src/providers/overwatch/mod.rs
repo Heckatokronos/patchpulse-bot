@@ -1,6 +1,6 @@
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
-use crate::providers::http::{merge_and_limit_articles, SharedHttpClient};
+use crate::providers::http::{SharedHttpClient, merge_and_limit_articles};
 use crate::providers::steam::SteamNewsClient;
 use crate::providers::text::clean_rich_text;
 use crate::storage::BotLocale;
