@@ -1,5 +1,22 @@
 [
   {
+    "version": "0.8.0",
+    "date_ru": "17 дек 2026",
+    "date_en": "Dec 17, 2026",
+    "tag_ru": "Релиз 0.8.0 · Rust 2024 и стабильность",
+    "tag_en": "Release 0.8.0 · Rust 2024 & stability",
+    "title_ru": "Переход на Rust 2024, чистые ленты и надёжная работа статуса",
+    "title_en": "Rust 2024 upgrade, cleaner feeds & resilient status",
+    "paragraphs_ru": [
+      "Перевели бота на Rust Edition 2024 и современный криптопровайдер aws-lc-rs с поддержкой постквантового TLS. Убрали сломанный RSS форума Deadlock (лента теперь идёт напрямую из Steam API без ошибок опроса), отфильтровали архивные и завершённые инциденты в /status и очистили новости VALORANT от рекламных блоков и склеенных заголовков.",
+      "Починили ротацию статуса бота в Discord после переподключений WebSocket, а сайт перевели на Node.js 26 LTS и Next.js 16.5 с автоматическими регрессионными тестами, строгой валидацией API и ускоренной загрузкой."
+    ],
+    "paragraphs_en": [
+      "Upgraded the bot to Rust Edition 2024 and switched TLS to the aws-lc-rs provider with post-quantum cipher support. Removed the broken Deadlock forum RSS feed (now powered directly by Steam API with zero poll errors), filtered archived and completed Riot status alerts, and cleaned up VALORANT promo blocks and glued headings.",
+      "Fixed rotating Discord presence after WebSocket reconnects, and upgraded the companion site to Node.js 26 LTS and Next.js 16.5 with automated regression tests, strict API validation, and faster loading."
+    ]
+  },
+  {
     "version": "0.7.0",
     "date_ru": "15 дек 2026",
     "date_en": "Dec 15, 2026",

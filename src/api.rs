@@ -779,7 +779,7 @@ mod tests {
         assert!(ok.contains("Gameplay Update 7.38"), "{ok}");
         assert!(ok.contains("Overwatch Retail Patch Notes"), "{ok}");
         assert!(ok.contains("VALORANT Patch Notes 10.04"), "{ok}");
-        assert!(ok.contains("Release 0.7.0"), "{ok}");
+        assert!(ok.contains(&format!("Release {APP_VERSION}")), "{ok}");
         assert!(ok.contains("X-Content-Type-Options: nosniff"), "{ok}");
 
         let ok_ru = send_raw(
@@ -789,7 +789,7 @@ mod tests {
         .await;
         assert!(ok_ru.starts_with("HTTP/1.1 200 OK"), "{ok_ru}");
         assert!(ok_ru.contains("Обновление 26.24"), "{ok_ru}");
-        assert!(ok_ru.contains("Релиз 0.7.0"), "{ok_ru}");
+        assert!(ok_ru.contains(&format!("Релиз {APP_VERSION}")), "{ok_ru}");
 
         let _ = tx.send(true);
         let _ = handle.await;

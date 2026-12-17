@@ -1,8 +1,8 @@
-# PatchPulse Bot `v0.7.0`
+# PatchPulse Bot `v0.8.0`
 
 **English** | [Русский](README.ru.md)
 
-High-performance Discord bot written in Rust for tracking official updates across **6 games** (**League of Legends**, **VALORANT**, **Overwatch 2**, **Deadlock**, **Counter-Strike 2**, and **Dota 2**), automating **Clash** tournaments & 5-stack LFG cards, and streaming low-latency voice **TTS**.
+High-performance Discord bot written in **Rust 2024** (`rustc 1.100+`, `aws-lc-rs` post-quantum TLS) for tracking official updates across **6 games** (**League of Legends**, **VALORANT**, **Overwatch 2**, **Deadlock**, **Counter-Strike 2**, and **Dota 2**), automating **Clash** tournaments & 5-stack LFG cards, and streaming low-latency voice **TTS**.
 
 - **Website:** [slatejournal.xyz](https://slatejournal.xyz)
 - **Invite Bot:** [Add PatchPulse to your Discord server](https://discord.com/oauth2/authorize?client_id=1280789390100005015)
@@ -13,14 +13,13 @@ High-performance Discord bot written in Rust for tracking official updates acros
 
 ### Game Monitoring & Discord Cards
 - **6 Supported Games (Zero Extra API Keys):**
-  - **League of Legends & VALORANT:** official Riot Games news (`en-us` / `ru-ru`) via shared Next.js CMS parser with RAM article caching.
+  - **League of Legends & VALORANT:** official Riot Games news (`en-us` / `ru-ru`) via shared Next.js CMS parser with promo/CTA stripping and RAM article caching.
   - **Overwatch 2:** dual-source feed combining Blizzard's official retail patch notes (`overwatch.blizzard.com/{locale}/news/patch-notes/`) and Steam Community Announcements (`appid=2357570`).
-  - **Deadlock:** dual-source feed combining official forum changelog RSS and Steam News API (`appid=1422450`).
-  - **Counter-Strike 2 & Dota 2:** unified Steam News API (`appid=730` & `appid=570`) with native section headings and consecutive hero/map change grouping.
+  - **Deadlock, Counter-Strike 2 & Dota 2:** unified Steam News API (`appid=1422450`, `730`, `570`) with native section headings and consecutive hero/map change grouping.
 - **Interactive Discord Components v2:** compact cards with cover art, a `Read more` ephemeral modal for long changelogs, direct source links, in-place refresh buttons on `/status` and `/health`, and optional auto-threads for major patches.
 - **Per-Server Localization (EN / RU):** defaults to **English** (`en-us` / `en_US`). Admins can switch any server to **Russian** (`ru-ru` / `ru_RU`) anytime via `/language` or `/setup`, dynamically switching bot replies, localized error messages, LoL / VALORANT / Overwatch 2 feeds, Riot server status translations, and Data Dragon champion names.
 - **Clash Automation & LFG:** idempotently creates, reschedules, and cancels Discord Scheduled Events for Clash phases, posts lock-in reminders, and provides persistent `/clash_lfg` 5-role signup cards that survive bot restarts.
-- **Live Server Status & Champion Rotation:** `/status` for Riot incidents & maintenance notices, `/rotation` for weekly free standard and new-player champion pools, and rotating Rich Presence with live patch numbers.
+- **Live Server Status & Champion Rotation:** `/status` for active Riot incidents & maintenance notices (filtering out archived, completed, and non-public entries), `/rotation` for weekly free standard and new-player champion pools, and reconnect-safe rotating Rich Presence with live patch numbers.
 
 ### Low-Latency Voice TTS
 - **Streaming Synthesis (`edge-tts-daemon` + `Songbird 0.6`):** local HTTP daemon streams audio chunks over IPv4 (`~1.2s` start latency) into an async RAM buffer feeding Songbird's mono voice pipeline.
@@ -29,7 +28,7 @@ High-performance Discord bot written in Rust for tracking official updates acros
 
 ### Optional Read-Only Web API
 - Strictly bound to loopback (`127.0.0.1` / `::1`), `GET`-only, protected by constant-time `X-Internal-Token` verification.
-- Serves `/api/v1/public/health` and `/api/v1/public/overview?locale=en|ru` with sanitized public snapshots (uptime, server count, all 6 game feeds, status alerts, rotation, Clash schedule) and **zero** Discord IDs, secrets, or TTS content.
+- Serves `/api/v1/public/health` and `/api/v1/public/overview?locale=en|ru` with sanitized public snapshots (uptime, server count, all 6 game feeds, status alerts, rotation, Clash schedule, and localized `changelog.json`) and **zero** Discord IDs, secrets, or TTS content.
 
 ---
 
@@ -81,7 +80,7 @@ High-performance Discord bot written in Rust for tracking official updates acros
 
 ## Build & Deployment
 
-Every push to `main` runs `cargo test --locked --all-targets` and builds a static Linux binary (`x86_64-unknown-linux-musl`) via GitHub Actions.
+Every push to `main` runs `cargo test --locked --all-targets` (Rust 2024 / `rustc 1.100+`) and builds a static Linux binary (`x86_64-unknown-linux-musl`) via GitHub Actions.
 
 ### VPS Setup (`/opt/patchpulse-bot`)
 1. Install Python package `edge-tts` and run `deploy/tts_daemon.py` as systemd service `edge-tts-daemon` on `127.0.0.1:8765`.
