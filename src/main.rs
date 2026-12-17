@@ -12,8 +12,8 @@ use patchpulse_bot::worker;
 use serenity::all::{ClientBuilder, GatewayIntents};
 use songbird::driver::MixMode;
 use songbird::SerenityInit;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
 use tracing::info;
 
@@ -66,6 +66,8 @@ async fn main() -> error::Result<()> {
             voice_tracker: Arc::clone(&voice_tracker),
             shutdown_rx: shutdown_rx.clone(),
             background_started: AtomicBool::new(false),
+            live_shard: Arc::new(RwLock::new(None)),
+            presence_idx: Arc::new(AtomicUsize::new(0)),
         })
         .register_songbird_from_config(songbird::Config::default().mix_mode(MixMode::Mono))
         .await?;

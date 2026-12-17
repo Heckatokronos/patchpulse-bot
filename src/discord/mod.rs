@@ -12,11 +12,11 @@ use crate::storage::{BotLocale, StateStore};
 use interactions::InteractionStore;
 use publisher::NewsDeliveryGate;
 use serenity::all::{
-    ActivityData, EventHandler, Guild, Interaction, Message, OnlineStatus, Ready, UnavailableGuild,
-    VoiceState,
+    ActivityData, EventHandler, Guild, Interaction, Message, OnlineStatus, Ready, ResumedEvent,
+    ShardMessenger, UnavailableGuild, VoiceState,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
 use tokio::time::{interval, sleep, Duration, MissedTickBehavior};
 use tracing::{error, info, warn};
@@ -52,12 +52,33 @@ pub struct ComponentHandler {
     pub voice_tracker: Arc<VoiceTracker>,
     pub shutdown_rx: watch::Receiver<bool>,
     pub background_started: AtomicBool,
+    pub live_shard: Arc<RwLock<Option<ShardMessenger>>>,
+    pub presence_idx: Arc<AtomicUsize>,
+}
+
+fn push_next_presence(shard: &ShardMessenger, metrics: &BotMetrics, idx: &AtomicUsize) {
+    let pool = metrics.presence_pool();
+    if !pool.is_empty() {
+        let current = idx.fetch_add(1, Ordering::Relaxed);
+        let status_text = &pool[current % pool.len()];
+        shard.set_presence(
+            Some(ActivityData::custom(status_text)),
+            OnlineStatus::Online,
+        );
+    }
 }
 
 #[serenity::async_trait]
 impl EventHandler for ComponentHandler {
     async fn ready(&self, ctx: serenity::all::Context, ready: Ready) {
         info!("Discord подключён как {}", ready.user.name);
+
+        // Обновляем живой ShardMessenger при каждом ready (в том числе после реконнекта),
+        // чтобы ротатор статуса никогда не писал в закрытый канал старого шарда.
+        if let Ok(mut guard) = self.live_shard.write() {
+            *guard = Some(ctx.shard.clone());
+        }
+        push_next_presence(&ctx.shard, &self.metrics, &self.presence_idx);
 
         if self.background_started.swap(true, Ordering::SeqCst) {
             return;
@@ -66,12 +87,14 @@ impl EventHandler for ComponentHandler {
         let metrics = Arc::clone(&self.metrics);
         let rotate_secs = self.cfg.presence_rotate_secs.max(1);
         let mut shutdown_rx = self.shutdown_rx.clone();
-        let presence_ctx = ctx.clone();
+        let live_shard = Arc::clone(&self.live_shard);
+        let presence_idx = Arc::clone(&self.presence_idx);
 
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(rotate_secs));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            let mut idx = 0usize;
+            // Первый тик пропускаем, т.к. статус уже выставлен синхронно в ready()
+            ticker.tick().await;
 
             loop {
                 tokio::select! {
@@ -81,14 +104,9 @@ impl EventHandler for ComponentHandler {
                         }
                     }
                     _ = ticker.tick() => {
-                        let pool = metrics.presence_pool();
-                        if !pool.is_empty() {
-                            let status_text = &pool[idx % pool.len()];
-                            presence_ctx.set_presence(
-                                Some(ActivityData::custom(status_text)),
-                                OnlineStatus::Online,
-                            );
-                            idx = idx.wrapping_add(1);
+                        let shard = live_shard.read().ok().and_then(|g| g.clone());
+                        if let Some(shard) = shard {
+                            push_next_presence(&shard, &metrics, &presence_idx);
                         }
                     }
                 }
@@ -107,6 +125,14 @@ impl EventHandler for ComponentHandler {
             self.cfg.tts_idle_timeout_secs,
             self.shutdown_rx.clone(),
         ));
+    }
+
+    async fn resume(&self, ctx: serenity::all::Context, _: ResumedEvent) {
+        info!("Discord сессия возобновлена (RESUME), обновляем статус бота");
+        if let Ok(mut guard) = self.live_shard.write() {
+            *guard = Some(ctx.shard.clone());
+        }
+        push_next_presence(&ctx.shard, &self.metrics, &self.presence_idx);
     }
 
     async fn guild_delete(
