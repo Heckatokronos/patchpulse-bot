@@ -35,6 +35,7 @@ pub struct RiotClient {
     pub(crate) news_locale: String,
     pub(crate) article_cache: Arc<RwLock<HashMap<String, (String, String)>>>,
     pub(crate) champion_catalog: Arc<RwLock<ChampionCatalogCache>>,
+    pub(crate) match_cache: Arc<RwLock<HashMap<String, profile::CachedMatch>>>,
 }
 
 impl RiotClient {
@@ -51,6 +52,7 @@ impl RiotClient {
             news_locale: news_locale.trim().to_string(),
             article_cache: Arc::new(RwLock::new(HashMap::new())),
             champion_catalog: Arc::new(RwLock::new(HashMap::new())),
+            match_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 

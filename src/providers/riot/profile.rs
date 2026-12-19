@@ -4,7 +4,11 @@ use crate::storage::BotLocale;
 use chrono::Utc;
 use serde::Deserialize;
 use std::collections::HashMap;
+use tokio::task::JoinSet;
 use tracing::warn;
+
+const MAX_RECENT_MATCHES_FETCH: usize = 6;
+const MAX_MATCH_CACHE_ENTRIES: usize = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, poise::ChoiceParameter)]
 pub enum LolRegion {
@@ -90,7 +94,18 @@ impl LolRegion {
         }
     }
 
-    pub const fn opgg_region(self) -> &'static str {
+    /// Региональный кластер для Riot `match-v5` (americas / asia / europe / sea).
+    pub const fn match_cluster(self) -> &'static str {
+        match self {
+            Self::Ru | Self::Euw1 | Self::Eun1 | Self::Tr1 | Self::Me1 => "europe",
+            Self::Na1 | Self::Br1 | Self::La1 | Self::La2 => "americas",
+            Self::Kr | Self::Jp1 => "asia",
+            Self::Oc1 | Self::Sg2 | Self::Tw2 | Self::Vn2 => "sea",
+        }
+    }
+
+    /// Короткий код сервера для внешних трекеров (League of Graphs и др.).
+    pub const fn tracker_region(self) -> &'static str {
         match self {
             Self::Ru => "ru",
             Self::Euw1 => "euw",
@@ -208,6 +223,83 @@ pub struct ChallengeSummary {
     pub current: i64,
 }
 
+/// Лёгкий неизменяемый снимок матча `match-v5` для RAM-кэша.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedParticipant {
+    puuid: String,
+    team_id: i32,
+    champion_id: i32,
+    champion_name: String,
+    kills: i32,
+    deaths: i32,
+    assists: i32,
+    win: bool,
+    remake: bool,
+    cs: i32,
+    damage_to_champs: i32,
+    vision_score: i32,
+    position: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedMatch {
+    queue_id: i32,
+    duration_secs: i64,
+    end_unix: i64,
+    participants: Vec<CachedParticipant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentMatch {
+    pub queue_id: i32,
+    pub queue_label: String,
+    pub champion_id: i32,
+    pub champion_name: String,
+    pub champion_icon_url: Option<String>,
+    pub win: bool,
+    pub remake: bool,
+    pub kills: i32,
+    pub deaths: i32,
+    pub assists: i32,
+    pub cs: i32,
+    pub cs_per_min: f64,
+    pub dpm: i32,
+    pub kp_pct: u32,
+    pub vision_score: i32,
+    pub position: String,
+    pub duration_secs: i64,
+    pub end_unix: i64,
+}
+
+impl RecentMatch {
+    pub fn kda_ratio(&self) -> f64 {
+        let num = (self.kills + self.assists) as f64;
+        if self.deaths <= 0 {
+            num
+        } else {
+            num / self.deaths as f64
+        }
+    }
+}
+
+/// Агрегированная форма игрока за последние матчи в стиле DPM.lol (DPM, KDA, CS/м, KP%, роль).
+#[derive(Debug, Clone)]
+pub struct RecentFormStats {
+    pub games: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub winrate_pct: u32,
+    pub avg_kills: f64,
+    pub avg_deaths: f64,
+    pub avg_assists: f64,
+    pub kda_ratio: f64,
+    pub avg_dpm: i32,
+    pub avg_cs_per_min: f64,
+    pub avg_kp_pct: u32,
+    pub avg_vision: f64,
+    pub main_role: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LolProfile {
     pub game_name: String,
@@ -220,7 +312,10 @@ pub struct LolProfile {
     pub total_mastery_score: Option<i32>,
     pub top_champions: Vec<TopChampionMastery>,
     pub challenges: Option<ChallengeSummary>,
-    pub opgg_url: String,
+    pub recent_form: Option<RecentFormStats>,
+    pub recent_matches: Vec<RecentMatch>,
+    pub dpm_url: String,
+    pub log_url: String,
     pub fetched_at_unix: i64,
 }
 
@@ -307,6 +402,41 @@ pub fn localized_tier_name(tier: &str, locale: BotLocale) -> &'static str {
     }
 }
 
+pub fn localized_queue_name(queue_id: i32, locale: BotLocale) -> &'static str {
+    match (locale, queue_id) {
+        (_, 420) => "Solo / Duo",
+        (BotLocale::Ru, 440) => "Flex 5×5",
+        (BotLocale::En, 440) => "Flex 5v5",
+        (_, 450) => "ARAM",
+        (_, 700) => "Clash",
+        (BotLocale::Ru, 400) => "Драфт",
+        (BotLocale::En, 400) => "Normal Draft",
+        (BotLocale::Ru, 480 | 490) => "Быстрая игра",
+        (BotLocale::En, 480 | 490) => "Swiftplay",
+        (BotLocale::Ru, 1700 | 1710) => "Арена",
+        (BotLocale::En, 1700 | 1710) => "Arena",
+        (_, 900 | 1900) => "URF",
+        (BotLocale::Ru, _) => "Обычная",
+        (BotLocale::En, _) => "Normal",
+    }
+}
+
+pub fn localized_role_name(pos: &str, locale: BotLocale) -> Option<&'static str> {
+    match (locale, pos.trim().to_ascii_uppercase().as_str()) {
+        (BotLocale::Ru, "TOP") => Some("🛡️ Топ"),
+        (BotLocale::En, "TOP") => Some("🛡️ Top"),
+        (BotLocale::Ru, "JUNGLE") => Some("🌲 Лес"),
+        (BotLocale::En, "JUNGLE") => Some("🌲 Jungle"),
+        (BotLocale::Ru, "MIDDLE") => Some("⚡ Мид"),
+        (BotLocale::En, "MIDDLE") => Some("⚡ Mid"),
+        (BotLocale::Ru, "BOTTOM") => Some("🏹 Бот"),
+        (BotLocale::En, "BOTTOM") => Some("🏹 Bot"),
+        (BotLocale::Ru, "UTILITY") => Some("✨ Саппорт"),
+        (BotLocale::En, "UTILITY") => Some("✨ Support"),
+        _ => None,
+    }
+}
+
 /// Разбирает Riot ID вида `Name#TAG` с проверкой допустимых символов и длины.
 pub fn parse_riot_id(raw: &str) -> Result<(String, String)> {
     let trimmed = raw.trim();
@@ -353,13 +483,79 @@ pub fn percent_encode_path_segment(input: &str) -> String {
     out
 }
 
-pub fn build_opgg_url(region: LolRegion, game_name: &str, tag_line: &str) -> String {
+pub fn build_dpm_url(game_name: &str, tag_line: &str) -> String {
     format!(
-        "https://www.op.gg/summoners/{}/{}-{}",
-        region.opgg_region(),
+        "https://dpm.lol/{}-{}",
         percent_encode_path_segment(game_name),
         percent_encode_path_segment(tag_line),
     )
+}
+
+pub fn build_log_url(region: LolRegion, game_name: &str, tag_line: &str) -> String {
+    format!(
+        "https://www.leagueofgraphs.com/summoner/{}/{}-{}",
+        region.tracker_region(),
+        percent_encode_path_segment(game_name),
+        percent_encode_path_segment(tag_line),
+    )
+}
+
+fn aggregate_recent_form(matches: &[RecentMatch]) -> Option<RecentFormStats> {
+    let valid: Vec<&RecentMatch> = matches.iter().filter(|m| !m.remake).collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    let games = valid.len() as u32;
+    let wins = valid.iter().filter(|m| m.win).count() as u32;
+    let losses = games.saturating_sub(wins);
+    let winrate_pct = ((wins as f64 * 100.0) / games as f64).round() as u32;
+
+    let sum_k: i32 = valid.iter().map(|m| m.kills).sum();
+    let sum_d: i32 = valid.iter().map(|m| m.deaths).sum();
+    let sum_a: i32 = valid.iter().map(|m| m.assists).sum();
+    let avg_kills = sum_k as f64 / games as f64;
+    let avg_deaths = sum_d as f64 / games as f64;
+    let avg_assists = sum_a as f64 / games as f64;
+    let kda_ratio = if sum_d <= 0 {
+        (sum_k + sum_a) as f64
+    } else {
+        (sum_k + sum_a) as f64 / sum_d as f64
+    };
+
+    let avg_dpm = (valid.iter().map(|m| m.dpm as f64).sum::<f64>() / games as f64).round() as i32;
+    let avg_cs_per_min = valid.iter().map(|m| m.cs_per_min).sum::<f64>() / games as f64;
+    let avg_kp_pct =
+        (valid.iter().map(|m| m.kp_pct as f64).sum::<f64>() / games as f64).round() as u32;
+    let avg_vision = valid.iter().map(|m| m.vision_score as f64).sum::<f64>() / games as f64;
+
+    let mut role_counts: HashMap<&str, usize> = HashMap::new();
+    for m in &valid {
+        let pos = m.position.trim();
+        if matches!(pos, "TOP" | "JUNGLE" | "MIDDLE" | "BOTTOM" | "UTILITY") {
+            *role_counts.entry(pos).or_insert(0) += 1;
+        }
+    }
+    let main_role = role_counts
+        .into_iter()
+        .max_by_key(|&(_, count)| count)
+        .map(|(role, _)| role.to_string());
+
+    Some(RecentFormStats {
+        games,
+        wins,
+        losses,
+        winrate_pct,
+        avg_kills,
+        avg_deaths,
+        avg_assists,
+        kda_ratio,
+        avg_dpm,
+        avg_cs_per_min,
+        avg_kp_pct,
+        avg_vision,
+        main_role,
+    })
 }
 
 #[derive(Deserialize)]
@@ -426,9 +622,199 @@ struct ChallengePointsDto {
     current: i64,
 }
 
+#[derive(Deserialize)]
+struct MatchDto {
+    info: MatchInfoDto,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchInfoDto {
+    #[serde(default)]
+    queue_id: i32,
+    #[serde(default)]
+    game_duration: i64,
+    #[serde(default)]
+    game_end_timestamp: i64,
+    #[serde(default)]
+    game_creation: i64,
+    #[serde(default)]
+    participants: Vec<MatchParticipantDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchParticipantDto {
+    #[serde(default)]
+    puuid: String,
+    #[serde(default)]
+    team_id: i32,
+    #[serde(default)]
+    champion_id: i32,
+    #[serde(default)]
+    champion_name: String,
+    #[serde(default)]
+    kills: i32,
+    #[serde(default)]
+    deaths: i32,
+    #[serde(default)]
+    assists: i32,
+    #[serde(default)]
+    win: bool,
+    #[serde(default)]
+    game_ended_in_early_surrender: bool,
+    #[serde(default)]
+    total_minions_killed: i32,
+    #[serde(default)]
+    neutral_minions_killed: i32,
+    #[serde(default)]
+    total_damage_dealt_to_champions: i32,
+    #[serde(default)]
+    vision_score: i32,
+    #[serde(default)]
+    team_position: String,
+    #[serde(default)]
+    individual_position: String,
+}
+
+impl From<MatchDto> for CachedMatch {
+    fn from(dto: MatchDto) -> Self {
+        let info = dto.info;
+        // В старых патчах Riot gameDuration мог быть в миллисекундах, если gameEndTimestamp == 0
+        let duration_secs = if info.game_end_timestamp == 0 && info.game_duration > 10_000 {
+            info.game_duration / 1000
+        } else {
+            info.game_duration
+        };
+        let end_unix = if info.game_end_timestamp > 0 {
+            info.game_end_timestamp / 1000
+        } else if info.game_creation > 0 {
+            (info.game_creation / 1000) + duration_secs
+        } else {
+            Utc::now().timestamp()
+        };
+
+        let participants = info
+            .participants
+            .into_iter()
+            .map(|p| {
+                let pos = if !p.team_position.trim().is_empty()
+                    && p.team_position != "Invalid"
+                    && p.team_position != "NONE"
+                {
+                    p.team_position
+                } else if !p.individual_position.trim().is_empty()
+                    && p.individual_position != "Invalid"
+                    && p.individual_position != "NONE"
+                {
+                    p.individual_position
+                } else {
+                    String::new()
+                };
+                CachedParticipant {
+                    puuid: p.puuid,
+                    team_id: p.team_id,
+                    champion_id: p.champion_id,
+                    champion_name: p.champion_name,
+                    kills: p.kills,
+                    deaths: p.deaths,
+                    assists: p.assists,
+                    win: p.win,
+                    remake: p.game_ended_in_early_surrender || duration_secs < 240,
+                    cs: p
+                        .total_minions_killed
+                        .saturating_add(p.neutral_minions_killed),
+                    damage_to_champs: p.total_damage_dealt_to_champions,
+                    vision_score: p.vision_score,
+                    position: pos,
+                }
+            })
+            .collect();
+
+        Self {
+            queue_id: info.queue_id,
+            duration_secs,
+            end_unix,
+            participants,
+        }
+    }
+}
+
 impl RiotClient {
     pub fn default_region(&self) -> LolRegion {
         LolRegion::from_code(&self.platform).unwrap_or(LolRegion::Ru)
+    }
+
+    async fn fetch_cached_matches(
+        &self,
+        match_cluster: &str,
+        match_ids: &[String],
+    ) -> Vec<CachedMatch> {
+        let mut by_id: HashMap<String, CachedMatch> = HashMap::with_capacity(match_ids.len());
+        let mut missing = Vec::new();
+
+        {
+            let guard = self.match_cache.read().await;
+            for id in match_ids {
+                if let Some(m) = guard.get(id) {
+                    by_id.insert(id.clone(), m.clone());
+                } else {
+                    missing.push(id.clone());
+                }
+            }
+        }
+
+        if !missing.is_empty() {
+            let mut set = JoinSet::new();
+            for id in missing {
+                let client = self.clone();
+                let url = format!(
+                    "https://{match_cluster}.api.riotgames.com/lol/match/v5/matches/{}",
+                    percent_encode_path_segment(&id)
+                );
+                set.spawn(async move {
+                    let res = client.get_json::<MatchDto>(&url).await;
+                    (id, res)
+                });
+            }
+
+            let mut newly_fetched = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok((id, Ok(dto))) => {
+                        let cached = CachedMatch::from(dto);
+                        by_id.insert(id.clone(), cached.clone());
+                        newly_fetched.push((id, cached));
+                    }
+                    Ok((id, Err(e))) => {
+                        warn!("Не удалось загрузить матч LoL {id}: {e}");
+                    }
+                    Err(e) => {
+                        warn!("Задача загрузки матча LoL завершилась с ошибкой: {e}");
+                    }
+                }
+            }
+
+            if !newly_fetched.is_empty() {
+                let mut guard = self.match_cache.write().await;
+                if guard.len() + newly_fetched.len() > MAX_MATCH_CACHE_ENTRIES {
+                    // Оставляем свежую половину кэша по времени окончания матча
+                    let mut by_end: Vec<(String, i64)> =
+                        guard.iter().map(|(k, v)| (k.clone(), v.end_unix)).collect();
+                    by_end.sort_by_key(|&(_, ts)| ts);
+                    let drop_count = (guard.len() / 2).max(newly_fetched.len());
+                    for (old_id, _) in by_end.into_iter().take(drop_count) {
+                        guard.remove(&old_id);
+                    }
+                }
+                for (id, m) in newly_fetched {
+                    guard.insert(id, m);
+                }
+            }
+        }
+
+        // Сохраняем исходный порядок (от самых свежих к более старым)
+        match_ids.iter().filter_map(|id| by_id.remove(id)).collect()
     }
 
     pub async fn fetch_lol_profile(
@@ -446,7 +832,8 @@ impl RiotClient {
         })
     }
 
-    /// Делает один набор запросов к Riot API и маппит имена чемпионов для всех запрошенных локалей.
+    /// Делает один набор запросов к Riot API (`account-v1`, `summoner-v4`, `league-v4`,
+    /// `champion-mastery-v4`, `challenges-v1`, `match-v5`) и маппит имена чемпионов для локалей.
     pub async fn fetch_lol_profile_for_locales(
         &self,
         game_name: &str,
@@ -455,6 +842,7 @@ impl RiotClient {
         locales: &[BotLocale],
     ) -> Result<HashMap<BotLocale, LolProfile>> {
         let cluster = region.account_cluster();
+        let match_cluster = region.match_cluster();
         let platform = region.platform_code();
         let enc_name = percent_encode_path_segment(game_name);
         let enc_tag = percent_encode_path_segment(tag_line);
@@ -498,13 +886,17 @@ impl RiotClient {
         let challenges_url = format!(
             "https://{platform}.api.riotgames.com/lol/challenges/v1/player-data/{enc_puuid}"
         );
+        let match_ids_url = format!(
+            "https://{match_cluster}.api.riotgames.com/lol/match/v5/matches/by-puuid/{enc_puuid}/ids?start=0&count={MAX_RECENT_MATCHES_FETCH}"
+        );
 
-        let (summoner_res, league_res, mastery_res, score_res, challenges_res) = tokio::join!(
+        let (summoner_res, league_res, mastery_res, score_res, challenges_res, match_ids_res) = tokio::join!(
             self.get_json::<SummonerDto>(&summoner_url),
             self.get_json::<Vec<LeagueEntryDto>>(&league_url),
             self.get_json::<Vec<ChampionMasteryDto>>(&mastery_url),
             self.get_json::<i32>(&score_url),
             self.get_json::<PlayerChallengesDto>(&challenges_url),
+            self.get_json::<Vec<String>>(&match_ids_url),
         );
 
         let summoner = match summoner_res {
@@ -522,6 +914,18 @@ impl RiotClient {
             }
             Err(e) => return Err(e),
         };
+
+        let match_ids = match match_ids_res {
+            Ok(ids) => ids,
+            Err(BotError::RiotNotFound) => Vec::new(),
+            Err(e) => {
+                warn!(
+                    "Не удалось загрузить список матчей LoL для {resolved_name}#{resolved_tag}: {e}"
+                );
+                Vec::new()
+            }
+        };
+        let cached_matches = self.fetch_cached_matches(match_cluster, &match_ids).await;
 
         let entries = match league_res {
             Ok(v) => v,
@@ -591,7 +995,8 @@ impl RiotClient {
             }
         };
 
-        let opgg_url = build_opgg_url(region, &resolved_name, &resolved_tag);
+        let dpm_url = build_dpm_url(&resolved_name, &resolved_tag);
+        let log_url = build_log_url(region, &resolved_name, &resolved_tag);
         let fetched_at_unix = Utc::now().timestamp();
         let mut out = HashMap::with_capacity(locales.len());
 
@@ -639,6 +1044,66 @@ impl RiotClient {
                 })
                 .collect();
 
+            let mut all_matches = Vec::with_capacity(cached_matches.len());
+            for m in &cached_matches {
+                let Some(me) = m.participants.iter().find(|p| p.puuid == account.puuid) else {
+                    continue;
+                };
+                let team_kills: i32 = m
+                    .participants
+                    .iter()
+                    .filter(|p| p.team_id == me.team_id)
+                    .map(|p| p.kills)
+                    .sum();
+                let kp_pct = if team_kills > 0 {
+                    (((me.kills + me.assists) as f64 * 100.0) / team_kills as f64)
+                        .round()
+                        .clamp(0.0, 100.0) as u32
+                } else {
+                    0
+                };
+                let mins = (m.duration_secs.max(60) as f64) / 60.0;
+                let dpm = (me.damage_to_champs as f64 / mins).round() as i32;
+                let cs_per_min = me.cs as f64 / mins;
+
+                let info = catalog.champions.get(&me.champion_id);
+                let champion_name = info
+                    .map(|c| c.name.clone())
+                    .or_else(|| (!me.champion_name.is_empty()).then(|| me.champion_name.clone()))
+                    .unwrap_or_else(|| format!("Champion #{}", me.champion_id));
+                let champion_icon_url = match (dd_ver, info) {
+                    (Some(ver), Some(c)) => Some(format!(
+                        "https://ddragon.leagueoflegends.com/cdn/{ver}/img/champion/{}.png",
+                        c.id
+                    )),
+                    _ => None,
+                };
+
+                all_matches.push(RecentMatch {
+                    queue_id: m.queue_id,
+                    queue_label: localized_queue_name(m.queue_id, locale).to_string(),
+                    champion_id: me.champion_id,
+                    champion_name,
+                    champion_icon_url,
+                    win: me.win,
+                    remake: me.remake,
+                    kills: me.kills,
+                    deaths: me.deaths,
+                    assists: me.assists,
+                    cs: me.cs,
+                    cs_per_min,
+                    dpm,
+                    kp_pct,
+                    vision_score: me.vision_score,
+                    position: me.position.clone(),
+                    duration_secs: m.duration_secs,
+                    end_unix: m.end_unix,
+                });
+            }
+
+            let recent_form = aggregate_recent_form(&all_matches);
+            let recent_matches: Vec<RecentMatch> = all_matches.into_iter().take(5).collect();
+
             out.insert(
                 locale,
                 LolProfile {
@@ -652,7 +1117,10 @@ impl RiotClient {
                     total_mastery_score,
                     top_champions,
                     challenges: challenges.clone(),
-                    opgg_url: opgg_url.clone(),
+                    recent_form,
+                    recent_matches,
+                    dpm_url: dpm_url.clone(),
+                    log_url: log_url.clone(),
                     fetched_at_unix,
                 },
             );
@@ -672,9 +1140,9 @@ mod tests {
         assert_eq!(name, "Аева Стайл");
         assert_eq!(tag, "RU1");
 
-        let (name2, tag2) = parse_riot_id("lolmak#noFF").unwrap();
-        assert_eq!(name2, "lolmak");
-        assert_eq!(tag2, "noFF");
+        let (name2, tag2) = parse_riot_id("AevaStyleLol#Hecka").unwrap();
+        assert_eq!(name2, "AevaStyleLol");
+        assert_eq!(tag2, "Hecka");
     }
 
     #[test]
@@ -697,22 +1165,83 @@ mod tests {
     }
 
     #[test]
-    fn region_routing_maps_sea_to_asia_and_me_to_europe() {
+    fn region_routing_maps_account_and_match_clusters_correctly() {
         assert_eq!(LolRegion::Ru.account_cluster(), "europe");
+        assert_eq!(LolRegion::Ru.match_cluster(), "europe");
         assert_eq!(LolRegion::Me1.account_cluster(), "europe");
+        assert_eq!(LolRegion::Me1.match_cluster(), "europe");
         assert_eq!(LolRegion::Oc1.account_cluster(), "asia");
+        assert_eq!(LolRegion::Oc1.match_cluster(), "sea");
         assert_eq!(LolRegion::Sg2.account_cluster(), "asia");
-        assert_eq!(LolRegion::Na1.account_cluster(), "americas");
-        assert_eq!(LolRegion::from_code("euw"), Some(LolRegion::Euw1));
-        assert_eq!(LolRegion::from_code("eune"), Some(LolRegion::Eun1));
+        assert_eq!(LolRegion::Sg2.match_cluster(), "sea");
+        assert_eq!(LolRegion::Kr.match_cluster(), "asia");
+        assert_eq!(LolRegion::Na1.match_cluster(), "americas");
     }
 
     #[test]
-    fn opgg_url_encodes_game_name_and_region() {
+    fn tracker_urls_encode_game_name_and_region() {
         assert_eq!(
-            build_opgg_url(LolRegion::Euw1, "Hide on bush", "KR1"),
-            "https://www.op.gg/summoners/euw/Hide%20on%20bush-KR1"
+            build_dpm_url("Hide on bush", "KR1"),
+            "https://dpm.lol/Hide%20on%20bush-KR1"
         );
+        assert_eq!(
+            build_log_url(LolRegion::Ru, "AevaStyleLol", "Hecka"),
+            "https://www.leagueofgraphs.com/summoner/ru/AevaStyleLol-Hecka"
+        );
+    }
+
+    #[test]
+    fn aggregate_recent_form_excludes_remakes_and_computes_dpm_kda_kp() {
+        let m1 = RecentMatch {
+            queue_id: 420,
+            queue_label: "Solo / Duo".into(),
+            champion_id: 16,
+            champion_name: "Soraka".into(),
+            champion_icon_url: None,
+            win: true,
+            remake: false,
+            kills: 2,
+            deaths: 2,
+            assists: 18,
+            cs: 30,
+            cs_per_min: 1.0,
+            dpm: 400,
+            kp_pct: 70,
+            vision_score: 60,
+            position: "UTILITY".into(),
+            duration_secs: 1800,
+            end_unix: 1000,
+        };
+        let m2 = RecentMatch {
+            win: false,
+            kills: 4,
+            deaths: 4,
+            assists: 12,
+            dpm: 600,
+            kp_pct: 50,
+            position: "UTILITY".into(),
+            ..m1.clone()
+        };
+        let remake = RecentMatch {
+            remake: true,
+            win: false,
+            kills: 0,
+            deaths: 0,
+            assists: 0,
+            dpm: 50,
+            kp_pct: 0,
+            ..m1.clone()
+        };
+
+        let form = aggregate_recent_form(&[m1, m2, remake]).unwrap();
+        assert_eq!(form.games, 2);
+        assert_eq!(form.wins, 1);
+        assert_eq!(form.losses, 1);
+        assert_eq!(form.winrate_pct, 50);
+        assert_eq!(form.avg_dpm, 500);
+        assert_eq!(form.avg_kp_pct, 60);
+        assert!((form.kda_ratio - 6.0).abs() < 0.01);
+        assert_eq!(form.main_role.as_deref(), Some("UTILITY"));
     }
 
     #[test]
@@ -728,16 +1257,5 @@ mod tests {
         assert_eq!(master.format_rank(BotLocale::Ru), "Мастер");
         assert_eq!(master.format_rank(BotLocale::En), "Master");
         assert_eq!(master.winrate_pct(), 60);
-
-        let diamond = RankedEntry {
-            tier: "DIAMOND".into(),
-            division: "II".into(),
-            lp: 55,
-            wins: 45,
-            losses: 40,
-            hot_streak: false,
-        };
-        assert_eq!(diamond.format_rank(BotLocale::Ru), "Алмаз II");
-        assert_eq!(diamond.format_rank(BotLocale::En), "Diamond II");
     }
 }

@@ -563,11 +563,11 @@ pub async fn handle_component_interaction(
         };
 
         match action {
-            "ov" | "ch" => {
-                let next_view = if action == "ch" {
-                    ProfileView::Champions
-                } else {
-                    ProfileView::Overview
+            "ov" | "ch" | "mt" => {
+                let next_view = match action {
+                    "ch" => ProfileView::Champions,
+                    "mt" => ProfileView::Matches,
+                    _ => ProfileView::Overview,
                 };
                 cached.view = next_view;
                 let components = build_lol_profile_v2_components(
@@ -639,6 +639,7 @@ pub async fn handle_component_interaction(
                         let back_action = match cached.view {
                             ProfileView::Overview => "ov",
                             ProfileView::Champions => "ch",
+                            ProfileView::Matches => "mt",
                         };
                         let err_card = vec![container(
                             0xED4245,

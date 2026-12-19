@@ -194,6 +194,41 @@ pub struct PublicChallengeSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PublicRecentForm {
+    pub games: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub winrate_pct: u32,
+    pub avg_kills: f64,
+    pub avg_deaths: f64,
+    pub avg_assists: f64,
+    pub kda_ratio: f64,
+    pub avg_dpm: i32,
+    pub avg_cs_per_min: f64,
+    pub avg_kp_pct: u32,
+    pub avg_vision: f64,
+    pub main_role_label: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicRecentMatch {
+    pub queue_label: String,
+    pub champion_name: String,
+    pub champion_icon_url: Option<String>,
+    pub win: bool,
+    pub remake: bool,
+    pub kills: i32,
+    pub deaths: i32,
+    pub assists: i32,
+    pub kda_ratio: f64,
+    pub cs_per_min: f64,
+    pub dpm: i32,
+    pub kp_pct: u32,
+    pub duration_secs: i64,
+    pub end_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PublicLolProfile {
     pub game_name: String,
     pub tag_line: String,
@@ -206,14 +241,19 @@ pub struct PublicLolProfile {
     pub flex_rank: Option<PublicRankedEntry>,
     pub total_mastery_score: Option<i32>,
     pub challenges: Option<PublicChallengeSummary>,
+    pub recent_form: Option<PublicRecentForm>,
+    pub recent_matches: Vec<PublicRecentMatch>,
     pub top_champions: Vec<PublicTopChampion>,
-    pub opgg_url: String,
+    pub dpm_url: String,
+    pub log_url: String,
     pub fetched_at_unix: i64,
 }
 
 impl PublicLolProfile {
     fn from_profile(p: &LolProfile, locale: BotLocale) -> Self {
-        use crate::providers::riot::profile::{localized_tier_name, tier_emoji};
+        use crate::providers::riot::profile::{
+            localized_role_name, localized_tier_name, tier_emoji,
+        };
         Self {
             game_name: p.game_name.clone(),
             tag_line: p.tag_line.clone(),
@@ -237,6 +277,45 @@ impl PublicLolProfile {
                 emoji: tier_emoji(&c.level),
                 current: c.current,
             }),
+            recent_form: p.recent_form.as_ref().map(|f| PublicRecentForm {
+                games: f.games,
+                wins: f.wins,
+                losses: f.losses,
+                winrate_pct: f.winrate_pct,
+                avg_kills: (f.avg_kills * 10.0).round() / 10.0,
+                avg_deaths: (f.avg_deaths * 10.0).round() / 10.0,
+                avg_assists: (f.avg_assists * 10.0).round() / 10.0,
+                kda_ratio: (f.kda_ratio * 100.0).round() / 100.0,
+                avg_dpm: f.avg_dpm,
+                avg_cs_per_min: (f.avg_cs_per_min * 10.0).round() / 10.0,
+                avg_kp_pct: f.avg_kp_pct,
+                avg_vision: (f.avg_vision * 10.0).round() / 10.0,
+                main_role_label: f
+                    .main_role
+                    .as_deref()
+                    .and_then(|r| localized_role_name(r, locale)),
+            }),
+            recent_matches: p
+                .recent_matches
+                .iter()
+                .take(5)
+                .map(|m| PublicRecentMatch {
+                    queue_label: m.queue_label.clone(),
+                    champion_name: m.champion_name.clone(),
+                    champion_icon_url: m.champion_icon_url.clone(),
+                    win: m.win,
+                    remake: m.remake,
+                    kills: m.kills,
+                    deaths: m.deaths,
+                    assists: m.assists,
+                    kda_ratio: (m.kda_ratio() * 10.0).round() / 10.0,
+                    cs_per_min: (m.cs_per_min * 10.0).round() / 10.0,
+                    dpm: m.dpm,
+                    kp_pct: m.kp_pct,
+                    duration_secs: m.duration_secs,
+                    end_unix: m.end_unix,
+                })
+                .collect(),
             top_champions: p
                 .top_champions
                 .iter()
@@ -249,7 +328,8 @@ impl PublicLolProfile {
                     icon_url: c.icon_url.clone(),
                 })
                 .collect(),
-            opgg_url: p.opgg_url.clone(),
+            dpm_url: p.dpm_url.clone(),
+            log_url: p.log_url.clone(),
             fetched_at_unix: p.fetched_at_unix,
         }
     }
@@ -891,7 +971,10 @@ mod tests {
                 total_mastery_score: Some(320),
                 top_champions: vec![],
                 challenges: None,
-                opgg_url: "https://www.op.gg/summoners/ru/AevaStyleLol-Hecka".into(),
+                recent_form: None,
+                recent_matches: vec![],
+                dpm_url: "https://dpm.lol/AevaStyleLol-Hecka".into(),
+                log_url: "https://www.leagueofgraphs.com/summoner/ru/AevaStyleLol-Hecka".into(),
                 fetched_at_unix: Utc::now().timestamp(),
             },
         );

@@ -6,7 +6,8 @@ use crate::discord::interactions::{CachedProfileCard, PROFILE_PREFIX};
 use crate::discord::{Context, resolve_ctx_locale};
 use crate::error::BotError;
 use crate::providers::riot::profile::{
-    LolProfile, LolRegion, RankedEntry, localized_tier_name, parse_riot_id, tier_emoji,
+    LolProfile, LolRegion, RankedEntry, RecentFormStats, localized_role_name, localized_tier_name,
+    parse_riot_id, tier_emoji,
 };
 use crate::storage::{BotLocale, LinkedLolProfile};
 use serde_json::Value;
@@ -17,6 +18,7 @@ use std::time::Instant;
 pub enum ProfileView {
     Overview,
     Champions,
+    Matches,
 }
 
 fn escape_markdown(input: &str) -> String {
@@ -96,7 +98,52 @@ fn format_ranked_line(label: &str, entry: Option<&RankedEntry>, locale: BotLocal
     }
 }
 
-/// Интерактивная Components V2 карточка профиля League of Legends (вкладки Overview / Champions + Refresh + OP.GG).
+fn format_recent_form_block(form: &RecentFormStats, locale: BotLocale) -> String {
+    let role_suffix = form
+        .main_role
+        .as_deref()
+        .and_then(|r| localized_role_name(r, locale))
+        .map(|lbl| format!(" · {lbl}"))
+        .unwrap_or_default();
+
+    match locale {
+        BotLocale::Ru => format!(
+            "### 📈 Форма (последние {} игр)\n\
+• **{}% WR** ({}П / {}Пор.) · **{:.2} KDA** ({:.1} / {:.1} / {:.1})\n\
+• **{} DPM** · **{:.1} CS/м** · **{}% KP**{role_suffix}",
+            form.games,
+            form.winrate_pct,
+            form.wins,
+            form.losses,
+            form.kda_ratio,
+            form.avg_kills,
+            form.avg_deaths,
+            form.avg_assists,
+            form.avg_dpm,
+            form.avg_cs_per_min,
+            form.avg_kp_pct,
+        ),
+        BotLocale::En => format!(
+            "### 📈 Recent Form (last {} games)\n\
+• **{}% WR** ({}W / {}L) · **{:.2} KDA** ({:.1} / {:.1} / {:.1})\n\
+• **{} DPM** · **{:.1} CS/m** · **{}% KP**{role_suffix}",
+            form.games,
+            form.winrate_pct,
+            form.wins,
+            form.losses,
+            form.kda_ratio,
+            form.avg_kills,
+            form.avg_deaths,
+            form.avg_assists,
+            form.avg_dpm,
+            form.avg_cs_per_min,
+            form.avg_kp_pct,
+        ),
+    }
+}
+
+/// Интерактивная Components V2 карточка профиля League of Legends
+/// (вкладки Профиль / Чемпионы / Матчи + Обновить + DPM.lol / League of Graphs).
 pub fn build_lol_profile_v2_components(
     profile: &LolProfile,
     card_id: &str,
@@ -117,9 +164,11 @@ pub fn build_lol_profile_v2_components(
         flex_label,
         champs_heading,
         no_champs_text,
+        no_matches_text,
         updated_label,
         tab_overview,
         tab_champions,
+        tab_matches,
         refresh_btn,
     ) = match locale {
         BotLocale::Ru => (
@@ -132,9 +181,11 @@ pub fn build_lol_profile_v2_components(
             "Flex 5×5",
             "### 🏆 Лучшие чемпионы",
             "Нет данных о мастерстве чемпионов.",
+            "Недавних матчей в истории Riot пока нет.",
             "Обновлено",
             "📊 Профиль",
             "🏆 Чемпионы",
+            "📜 Матчи",
             "🔄 Обновить",
         ),
         BotLocale::En => (
@@ -147,9 +198,11 @@ pub fn build_lol_profile_v2_components(
             "Flex 5v5",
             "### 🏆 Top Champions",
             "No champion mastery data yet.",
+            "No recent matches found in Riot match history.",
             "Updated",
             "📊 Overview",
             "🏆 Champions",
+            "📜 Matches",
             "🔄 Refresh",
         ),
     };
@@ -197,6 +250,11 @@ pub fn build_lol_profile_v2_components(
                 format_ranked_line(flex_label, profile.flex_rank.as_ref(), locale),
             );
             inner.push(text_display(ranked_block));
+
+            if let Some(form) = &profile.recent_form {
+                inner.push(separator(true, 1));
+                inner.push(text_display(format_recent_form_block(form, locale)));
+            }
 
             if !profile.top_champions.is_empty() {
                 inner.push(separator(true, 1));
@@ -264,6 +322,56 @@ pub fn build_lol_profile_v2_components(
                 }
             }
         }
+        ProfileView::Matches => {
+            inner.push(separator(true, 1));
+            if let Some(form) = &profile.recent_form {
+                inner.push(text_display(format_recent_form_block(form, locale)));
+                inner.push(separator(true, 1));
+            }
+            if profile.recent_matches.is_empty() {
+                inner.push(text_display(no_matches_text));
+            } else {
+                let (win_lbl, loss_lbl, remake_lbl, cs_unit, min_unit) = match locale {
+                    BotLocale::Ru => ("Победа", "Поражение", "Ремейк", "CS/м", "м"),
+                    BotLocale::En => ("Win", "Loss", "Remake", "CS/m", "m"),
+                };
+                for m in &profile.recent_matches {
+                    let outcome = if m.remake {
+                        format!("⚪ **{remake_lbl}**")
+                    } else if m.win {
+                        format!("🟢 **{win_lbl}**")
+                    } else {
+                        format!("🔴 **{loss_lbl}**")
+                    };
+                    let mins = (m.duration_secs / 60).max(1);
+                    let kda_str = if m.deaths == 0 {
+                        "Perfect".to_string()
+                    } else {
+                        format!("{:.1} KDA", m.kda_ratio())
+                    };
+                    let text = format!(
+                        "{outcome} · {} · <t:{}:R>\n**{}** — **{} / {} / {}** ({kda_str})\n-# {} DPM · {:.1} {cs_unit} · {}% KP · {mins}{min_unit}",
+                        m.queue_label,
+                        m.end_unix,
+                        escape_markdown(&m.champion_name),
+                        m.kills,
+                        m.deaths,
+                        m.assists,
+                        m.dpm,
+                        m.cs_per_min,
+                        m.kp_pct,
+                    );
+                    if let Some(icon_url) = &m.champion_icon_url {
+                        inner.push(section(
+                            vec![text_display(text)],
+                            thumbnail(icon_url, Some(&m.champion_name)),
+                        ));
+                    } else {
+                        inner.push(text_display(text));
+                    }
+                }
+            }
+        }
     }
 
     inner.push(separator(true, 1));
@@ -272,34 +380,39 @@ pub fn build_lol_profile_v2_components(
         profile.fetched_at_unix
     )));
 
-    let ov_style = if view == ProfileView::Overview {
-        V2ButtonStyle::Primary
-    } else {
-        V2ButtonStyle::Secondary
-    };
-    let ch_style = if view == ProfileView::Champions {
-        V2ButtonStyle::Primary
-    } else {
-        V2ButtonStyle::Secondary
+    let btn_style = |target: ProfileView| {
+        if view == target {
+            V2ButtonStyle::Primary
+        } else {
+            V2ButtonStyle::Secondary
+        }
     };
 
     inner.push(action_row(vec![
         button_action(
             &format!("{PROFILE_PREFIX}ov:{card_id}"),
             tab_overview,
-            ov_style,
+            btn_style(ProfileView::Overview),
         ),
         button_action(
             &format!("{PROFILE_PREFIX}ch:{card_id}"),
             tab_champions,
-            ch_style,
+            btn_style(ProfileView::Champions),
+        ),
+        button_action(
+            &format!("{PROFILE_PREFIX}mt:{card_id}"),
+            tab_matches,
+            btn_style(ProfileView::Matches),
         ),
         button_action(
             &format!("{PROFILE_PREFIX}rf:{card_id}"),
             refresh_btn,
             V2ButtonStyle::Secondary,
         ),
-        button_link(&profile.opgg_url, "OP.GG"),
+    ]));
+    inner.push(action_row(vec![
+        button_link(&profile.dpm_url, "DPM.lol"),
+        button_link(&profile.log_url, "League of Graphs"),
     ]));
 
     vec![container(profile.accent_color(), inner)]
@@ -315,7 +428,7 @@ pub async fn profile(_ctx: Context<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Interactive League of Legends profile card (rank, level, challenges & top champions)
+/// Interactive League of Legends profile card (rank, DPM/KDA form, recent matches & top champions)
 #[poise::command(slash_command)]
 pub async fn lol(
     ctx: Context<'_>,
@@ -394,7 +507,7 @@ pub async fn lol(
 #[poise::command(slash_command)]
 pub async fn link(
     ctx: Context<'_>,
-    #[description = "Your Riot ID in Name#TAG format (e.g. lolmak#noFF)"] riot_id: String,
+    #[description = "Your Riot ID in Name#TAG format (e.g. AevaStyleLol#Hecka)"] riot_id: String,
     #[description = "Your LoL server region (defaults to bot region)"] region: Option<LolRegion>,
 ) -> Result<(), BotError> {
     let locale = resolve_ctx_locale(ctx).await;
@@ -465,14 +578,14 @@ pub async fn unlink(ctx: Context<'_>) -> Result<(), BotError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::riot::profile::{ChallengeSummary, TopChampionMastery};
+    use crate::providers::riot::profile::{ChallengeSummary, RecentMatch, TopChampionMastery};
 
     fn sample_profile() -> LolProfile {
         LolProfile {
-            game_name: "lolmak".into(),
-            tag_line: "noFF".into(),
+            game_name: "AevaStyleLol".into(),
+            tag_line: "Hecka".into(),
             region: LolRegion::Ru,
-            summoner_level: 985,
+            summoner_level: 342,
             profile_icon_url: Some(
                 "https://ddragon.leagueoflegends.com/cdn/16.24.1/img/profileicon/29.png".into(),
             ),
@@ -519,13 +632,52 @@ mod tests {
                 level: "DIAMOND".into(),
                 current: 18_420,
             }),
-            opgg_url: "https://www.op.gg/summoners/ru/lolmak-noFF".into(),
+            recent_form: Some(RecentFormStats {
+                games: 6,
+                wins: 4,
+                losses: 2,
+                winrate_pct: 67,
+                avg_kills: 5.5,
+                avg_deaths: 3.2,
+                avg_assists: 12.8,
+                kda_ratio: 5.72,
+                avg_dpm: 685,
+                avg_cs_per_min: 5.4,
+                avg_kp_pct: 66,
+                avg_vision: 48.0,
+                main_role: Some("UTILITY".into()),
+            }),
+            recent_matches: vec![RecentMatch {
+                queue_id: 420,
+                queue_label: "Solo / Duo".into(),
+                champion_id: 16,
+                champion_name: "Сорака".into(),
+                champion_icon_url: Some(
+                    "https://ddragon.leagueoflegends.com/cdn/16.24.1/img/champion/Soraka.png"
+                        .into(),
+                ),
+                win: true,
+                remake: false,
+                kills: 2,
+                deaths: 1,
+                assists: 22,
+                cs: 34,
+                cs_per_min: 1.1,
+                dpm: 420,
+                kp_pct: 74,
+                vision_score: 64,
+                position: "UTILITY".into(),
+                duration_secs: 1860,
+                end_unix: 1_797_640_000,
+            }],
+            dpm_url: "https://dpm.lol/AevaStyleLol-Hecka".into(),
+            log_url: "https://www.leagueofgraphs.com/summoner/ru/AevaStyleLol-Hecka".into(),
             fetched_at_unix: 1_797_650_000,
         }
     }
 
     #[test]
-    fn overview_card_contains_thumbnail_splash_and_action_buttons() {
+    fn overview_card_contains_thumbnail_splash_form_and_tracker_links() {
         let p = sample_profile();
         let comps =
             build_lol_profile_v2_components(&p, "abc123", ProfileView::Overview, BotLocale::Ru);
@@ -538,30 +690,35 @@ mod tests {
         assert_eq!(inner[0]["accessory"]["type"], 11);
         assert_eq!(inner[1]["type"], 12);
 
-        let last = inner.last().unwrap();
-        assert_eq!(last["type"], 1);
-        let btns = last["components"].as_array().unwrap();
-        assert_eq!(btns.len(), 4);
-        assert_eq!(btns[0]["custom_id"], "pp_prof:ov:abc123");
-        assert_eq!(btns[0]["style"], 1);
-        assert_eq!(btns[1]["custom_id"], "pp_prof:ch:abc123");
-        assert_eq!(btns[1]["style"], 2);
-        assert_eq!(btns[2]["custom_id"], "pp_prof:rf:abc123");
-        assert_eq!(btns[3]["style"], 5);
+        let rows: Vec<_> = inner.iter().filter(|c| c["type"] == 1).collect();
+        assert_eq!(rows.len(), 2);
+
+        let nav = rows[0]["components"].as_array().unwrap();
+        assert_eq!(nav.len(), 4);
+        assert_eq!(nav[0]["custom_id"], "pp_prof:ov:abc123");
+        assert_eq!(nav[0]["style"], 1);
+        assert_eq!(nav[1]["custom_id"], "pp_prof:ch:abc123");
+        assert_eq!(nav[2]["custom_id"], "pp_prof:mt:abc123");
+        assert_eq!(nav[3]["custom_id"], "pp_prof:rf:abc123");
+
+        let links = rows[1]["components"].as_array().unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0]["label"], "DPM.lol");
+        assert_eq!(links[1]["label"], "League of Graphs");
     }
 
     #[test]
-    fn champions_tab_renders_section_thumbnail_per_champion() {
+    fn matches_tab_renders_section_thumbnail_per_match() {
         let p = sample_profile();
         let comps =
-            build_lol_profile_v2_components(&p, "abc123", ProfileView::Champions, BotLocale::En);
+            build_lol_profile_v2_components(&p, "abc123", ProfileView::Matches, BotLocale::En);
         let inner = comps[0]["components"].as_array().unwrap();
-        // Header section + 2 champion sections = 3 sections with type 11 thumbnail accessories
         let thumb_sections: Vec<_> = inner
             .iter()
             .filter(|c| c["type"] == 9 && c["accessory"]["type"] == 11)
             .collect();
-        assert_eq!(thumb_sections.len(), 3);
+        // Header + 1 match = 2 sections with thumbnail
+        assert_eq!(thumb_sections.len(), 2);
     }
 
     #[test]
