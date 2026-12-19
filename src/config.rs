@@ -25,6 +25,8 @@ pub struct Config {
     pub tts_daemon_url: String,
     pub web_api_bind: String,
     pub web_api_token: Option<String>,
+    pub web_demo_lol_profile: Option<String>,
+    pub web_demo_lol_region: Option<String>,
 }
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -61,6 +63,24 @@ impl Config {
                 .unwrap_or_else(|_| "http://127.0.0.1:8765/tts".into()),
             web_api_bind: env::var("WEB_API_BIND").unwrap_or_else(|_| "127.0.0.1:8766".into()),
             web_api_token: env::var("WEB_API_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            web_demo_lol_profile: match env::var("WEB_DEMO_LOL_PROFILE") {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("none")
+                    {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Err(_) => Some("AevaStyleLol#Hecka".into()),
+            },
+            web_demo_lol_region: env::var("WEB_DEMO_LOL_REGION")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),

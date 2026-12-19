@@ -3,6 +3,7 @@ use crate::error::{BotError, Result};
 use crate::storage::BotLocale;
 use chrono::Utc;
 use serde::Deserialize;
+use std::collections::HashMap;
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, poise::ChoiceParameter)]
@@ -437,6 +438,22 @@ impl RiotClient {
         region: LolRegion,
         locale: BotLocale,
     ) -> Result<LolProfile> {
+        let mut by_locale = self
+            .fetch_lol_profile_for_locales(game_name, tag_line, region, &[locale])
+            .await?;
+        by_locale.remove(&locale).ok_or_else(|| {
+            BotError::Parse("Пустой результат загрузки профиля League of Legends".into())
+        })
+    }
+
+    /// Делает один набор запросов к Riot API и маппит имена чемпионов для всех запрошенных локалей.
+    pub async fn fetch_lol_profile_for_locales(
+        &self,
+        game_name: &str,
+        tag_line: &str,
+        region: LolRegion,
+        locales: &[BotLocale],
+    ) -> Result<HashMap<BotLocale, LolProfile>> {
         let cluster = region.account_cluster();
         let platform = region.platform_code();
         let enc_name = percent_encode_path_segment(game_name);
@@ -482,13 +499,12 @@ impl RiotClient {
             "https://{platform}.api.riotgames.com/lol/challenges/v1/player-data/{enc_puuid}"
         );
 
-        let (summoner_res, league_res, mastery_res, score_res, challenges_res, catalog) = tokio::join!(
+        let (summoner_res, league_res, mastery_res, score_res, challenges_res) = tokio::join!(
             self.get_json::<SummonerDto>(&summoner_url),
             self.get_json::<Vec<LeagueEntryDto>>(&league_url),
             self.get_json::<Vec<ChampionMasteryDto>>(&mastery_url),
             self.get_json::<i32>(&score_url),
             self.get_json::<PlayerChallengesDto>(&challenges_url),
-            self.load_ddragon_catalog(locale),
         );
 
         let summoner = match summoner_res {
@@ -575,64 +591,74 @@ impl RiotClient {
             }
         };
 
-        let dd_ver = (!catalog.version.is_empty()).then_some(catalog.version.as_str());
-        let profile_icon_url = dd_ver.map(|ver| {
-            format!(
-                "https://ddragon.leagueoflegends.com/cdn/{ver}/img/profileicon/{}.png",
-                summoner.profile_icon_id
-            )
-        });
-
-        let top_champions = raw_masteries
-            .into_iter()
-            .take(4)
-            .map(|m| {
-                let info = catalog.champions.get(&m.champion_id);
-                let name = info
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| format!("Champion #{}", m.champion_id));
-                let icon_url = match (dd_ver, info) {
-                    (Some(ver), Some(c)) => Some(format!(
-                        "https://ddragon.leagueoflegends.com/cdn/{ver}/img/champion/{}.png",
-                        c.id
-                    )),
-                    _ => None,
-                };
-                let splash_url = info.map(|c| {
-                    format!(
-                        "https://ddragon.leagueoflegends.com/cdn/img/champion/splash/{}_0.jpg",
-                        c.id
-                    )
-                });
-                let last_play_unix = (m.last_play_time > 0).then_some(m.last_play_time / 1000);
-                TopChampionMastery {
-                    champion_id: m.champion_id,
-                    name,
-                    level: m.champion_level,
-                    points: m.champion_points,
-                    last_play_unix,
-                    icon_url,
-                    splash_url,
-                }
-            })
-            .collect();
-
         let opgg_url = build_opgg_url(region, &resolved_name, &resolved_tag);
+        let fetched_at_unix = Utc::now().timestamp();
+        let mut out = HashMap::with_capacity(locales.len());
 
-        Ok(LolProfile {
-            game_name: resolved_name,
-            tag_line: resolved_tag,
-            region,
-            summoner_level: summoner.summoner_level,
-            profile_icon_url,
-            solo_rank,
-            flex_rank,
-            total_mastery_score,
-            top_champions,
-            challenges,
-            opgg_url,
-            fetched_at_unix: Utc::now().timestamp(),
-        })
+        for &locale in locales {
+            let catalog = self.load_ddragon_catalog(locale).await;
+            let dd_ver = (!catalog.version.is_empty()).then_some(catalog.version.as_str());
+            let profile_icon_url = dd_ver.map(|ver| {
+                format!(
+                    "https://ddragon.leagueoflegends.com/cdn/{ver}/img/profileicon/{}.png",
+                    summoner.profile_icon_id
+                )
+            });
+
+            let top_champions = raw_masteries
+                .iter()
+                .take(4)
+                .map(|m| {
+                    let info = catalog.champions.get(&m.champion_id);
+                    let name = info
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("Champion #{}", m.champion_id));
+                    let icon_url = match (dd_ver, info) {
+                        (Some(ver), Some(c)) => Some(format!(
+                            "https://ddragon.leagueoflegends.com/cdn/{ver}/img/champion/{}.png",
+                            c.id
+                        )),
+                        _ => None,
+                    };
+                    let splash_url = info.map(|c| {
+                        format!(
+                            "https://ddragon.leagueoflegends.com/cdn/img/champion/splash/{}_0.jpg",
+                            c.id
+                        )
+                    });
+                    let last_play_unix = (m.last_play_time > 0).then_some(m.last_play_time / 1000);
+                    TopChampionMastery {
+                        champion_id: m.champion_id,
+                        name,
+                        level: m.champion_level,
+                        points: m.champion_points,
+                        last_play_unix,
+                        icon_url,
+                        splash_url,
+                    }
+                })
+                .collect();
+
+            out.insert(
+                locale,
+                LolProfile {
+                    game_name: resolved_name.clone(),
+                    tag_line: resolved_tag.clone(),
+                    region,
+                    summoner_level: summoner.summoner_level,
+                    profile_icon_url,
+                    solo_rank: solo_rank.clone(),
+                    flex_rank: flex_rank.clone(),
+                    total_mastery_score,
+                    top_champions,
+                    challenges: challenges.clone(),
+                    opgg_url: opgg_url.clone(),
+                    fetched_at_unix,
+                },
+            );
+        }
+
+        Ok(out)
     }
 }
 

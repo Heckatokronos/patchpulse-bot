@@ -34,6 +34,8 @@ mod streamed_voice {
             tts_daemon_url: url,
             web_api_bind: "127.0.0.1:8766".into(),
             web_api_token: None,
+            web_demo_lol_profile: None,
+            web_demo_lol_region: None,
         };
         let tracker = Arc::new(VoiceTracker::new());
         let server = tokio::spawn(async move {
@@ -105,6 +107,8 @@ mod streamed_voice {
             tts_daemon_url: url,
             web_api_bind: "127.0.0.1:8766".into(),
             web_api_token: None,
+            web_demo_lol_profile: None,
+            web_demo_lol_region: None,
         };
         let tracker = Arc::new(VoiceTracker::new());
         let server = tokio::spawn(async move {

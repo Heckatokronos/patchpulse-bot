@@ -6,6 +6,7 @@ use crate::error::BotError;
 use crate::models::{BotMetrics, Game, NewsArticle, NewsCategory};
 use crate::providers::NewsProviders;
 use crate::providers::riot::news::{extract_lol_patch_number, extract_valorant_patch_number};
+use crate::providers::riot::profile::{LolRegion, parse_riot_id};
 use crate::storage::{BotLocale, GuildSettings, StateStore};
 use chrono::{Duration, Utc};
 use serenity::all::{GuildId, Http};
@@ -424,6 +425,33 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
     {
         for (loc, rot) in rotations {
             pctx.public_snapshot.set_rotation_for_locale(loc, &rot);
+        }
+    }
+
+    if !any_riot_unauthorized
+        && pctx.public_snapshot.profile_is_stale(1800)
+        && let Some(raw_id) = pctx.cfg.web_demo_lol_profile.as_deref()
+        && let Ok((name, tag)) = parse_riot_id(raw_id)
+    {
+        let region = pctx
+            .cfg
+            .web_demo_lol_region
+            .as_deref()
+            .and_then(LolRegion::from_code)
+            .unwrap_or_else(|| riot.default_region());
+        match riot
+            .fetch_lol_profile_for_locales(&name, &tag, region, &BotLocale::ALL)
+            .await
+        {
+            Ok(profiles) => {
+                for (loc, prof) in profiles {
+                    pctx.public_snapshot
+                        .set_featured_profile_for_locale(loc, &prof);
+                }
+            }
+            Err(e) => {
+                warn!("Не удалось обновить демо-профиль LoL ({name}#{tag}): {e}");
+            }
         }
     }
 

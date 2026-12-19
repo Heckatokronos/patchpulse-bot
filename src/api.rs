@@ -3,6 +3,7 @@ use crate::models::{
     AlertSeverity, BotMetrics, ChampionRotation, ClashPhaseEvent, Game, NewsArticle, NewsCategory,
     StatusAlert,
 };
+use crate::providers::riot::profile::{LolProfile, RankedEntry};
 use crate::storage::BotLocale;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -146,6 +147,114 @@ pub struct PublicClashEvent {
     pub start_unix: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicRankedEntry {
+    pub tier: String,
+    pub division: String,
+    pub label: String,
+    pub emoji: &'static str,
+    pub lp: i32,
+    pub wins: i32,
+    pub losses: i32,
+    pub winrate_pct: u32,
+    pub hot_streak: bool,
+}
+
+impl PublicRankedEntry {
+    fn from_ranked(r: &RankedEntry, locale: BotLocale) -> Self {
+        Self {
+            tier: r.tier.to_ascii_uppercase(),
+            division: r.division.clone(),
+            label: r.format_rank(locale),
+            emoji: r.tier_emoji(),
+            lp: r.lp,
+            wins: r.wins,
+            losses: r.losses,
+            winrate_pct: r.winrate_pct(),
+            hot_streak: r.hot_streak,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicTopChampion {
+    pub name: String,
+    pub level: i32,
+    pub points: i64,
+    pub last_play_unix: Option<i64>,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicChallengeSummary {
+    pub level: String,
+    pub label: &'static str,
+    pub emoji: &'static str,
+    pub current: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicLolProfile {
+    pub game_name: String,
+    pub tag_line: String,
+    pub region: String,
+    pub accent_color: String,
+    pub summoner_level: u64,
+    pub profile_icon_url: Option<String>,
+    pub splash_url: Option<String>,
+    pub solo_rank: Option<PublicRankedEntry>,
+    pub flex_rank: Option<PublicRankedEntry>,
+    pub total_mastery_score: Option<i32>,
+    pub challenges: Option<PublicChallengeSummary>,
+    pub top_champions: Vec<PublicTopChampion>,
+    pub opgg_url: String,
+    pub fetched_at_unix: i64,
+}
+
+impl PublicLolProfile {
+    fn from_profile(p: &LolProfile, locale: BotLocale) -> Self {
+        use crate::providers::riot::profile::{localized_tier_name, tier_emoji};
+        Self {
+            game_name: p.game_name.clone(),
+            tag_line: p.tag_line.clone(),
+            region: p.region.display_code().to_string(),
+            accent_color: format!("#{:06x}", p.accent_color()),
+            summoner_level: p.summoner_level,
+            profile_icon_url: p.profile_icon_url.clone(),
+            splash_url: p.main_splash_url().map(str::to_string),
+            solo_rank: p
+                .solo_rank
+                .as_ref()
+                .map(|r| PublicRankedEntry::from_ranked(r, locale)),
+            flex_rank: p
+                .flex_rank
+                .as_ref()
+                .map(|r| PublicRankedEntry::from_ranked(r, locale)),
+            total_mastery_score: p.total_mastery_score,
+            challenges: p.challenges.as_ref().map(|c| PublicChallengeSummary {
+                level: c.level.clone(),
+                label: localized_tier_name(&c.level, locale),
+                emoji: tier_emoji(&c.level),
+                current: c.current,
+            }),
+            top_champions: p
+                .top_champions
+                .iter()
+                .take(4)
+                .map(|c| PublicTopChampion {
+                    name: c.name.clone(),
+                    level: c.level,
+                    points: c.points,
+                    last_play_unix: c.last_play_unix,
+                    icon_url: c.icon_url.clone(),
+                })
+                .collect(),
+            opgg_url: p.opgg_url.clone(),
+            fetched_at_unix: p.fetched_at_unix,
+        }
+    }
+}
+
 impl From<&ClashPhaseEvent> for PublicClashEvent {
     fn from(ev: &ClashPhaseEvent) -> Self {
         Self {
@@ -161,6 +270,7 @@ struct LocalizedSnapshot {
     status_alerts: Vec<PublicStatusAlert>,
     status_updated_at: Option<i64>,
     rotation: Option<PublicRotation>,
+    featured_profile: Option<PublicLolProfile>,
     news_by_game: HashMap<Game, Vec<PublicArticle>>,
 }
 
@@ -232,6 +342,30 @@ impl PublicSnapshot {
             .unwrap_or(true)
     }
 
+    pub fn set_featured_profile_for_locale(&self, locale: BotLocale, profile: &LolProfile) {
+        if let Ok(mut g) = self.inner.write() {
+            let entry = g.by_locale.entry(locale).or_default();
+            entry.featured_profile = Some(PublicLolProfile::from_profile(profile, locale));
+        }
+    }
+
+    pub fn profile_is_stale(&self, max_age_secs: i64) -> bool {
+        let now = Utc::now().timestamp();
+        self.inner
+            .read()
+            .ok()
+            .map(|g| {
+                BotLocale::ALL.iter().any(|loc| {
+                    g.by_locale
+                        .get(loc)
+                        .and_then(|s| s.featured_profile.as_ref())
+                        .map(|p| now - p.fetched_at_unix >= max_age_secs)
+                        .unwrap_or(true)
+                })
+            })
+            .unwrap_or(true)
+    }
+
     pub fn set_clash(&self, events: &[ClashPhaseEvent]) {
         if let Ok(mut g) = self.inner.write() {
             g.clash = events
@@ -294,6 +428,11 @@ impl PublicSnapshot {
                 .get(&fallback_loc)
                 .and_then(|s| s.rotation.clone())
         });
+        let featured_profile = loc_data.featured_profile.or_else(|| {
+            snap.by_locale
+                .get(&fallback_loc)
+                .and_then(|s| s.featured_profile.clone())
+        });
 
         let mut news_map = serde_json::Map::new();
         for game in Game::ALL {
@@ -348,6 +487,7 @@ impl PublicSnapshot {
                 "updated_at_unix": loc_data.status_updated_at,
             },
             "rotation": rotation,
+            "featured_profile": featured_profile,
             "clash": snap.clash,
             "news": news_map,
             "changelog": changelog_for_locale(locale),
@@ -738,6 +878,23 @@ mod tests {
                 image_url: None,
             }],
         );
+        snap.set_featured_profile_for_locale(
+            BotLocale::En,
+            &crate::providers::riot::profile::LolProfile {
+                game_name: "AevaStyleLol".into(),
+                tag_line: "Hecka".into(),
+                region: crate::providers::riot::profile::LolRegion::Ru,
+                summoner_level: 250,
+                profile_icon_url: None,
+                solo_rank: None,
+                flex_rank: None,
+                total_mastery_score: Some(320),
+                top_champions: vec![],
+                challenges: None,
+                opgg_url: "https://www.op.gg/summoners/ru/AevaStyleLol-Hecka".into(),
+                fetched_at_unix: Utc::now().timestamp(),
+            },
+        );
         let metrics = Arc::new(BotMetrics::new());
         let (tx, rx) = watch::channel(false);
 
@@ -779,6 +936,7 @@ mod tests {
         assert!(ok.contains("Gameplay Update 7.38"), "{ok}");
         assert!(ok.contains("Overwatch Retail Patch Notes"), "{ok}");
         assert!(ok.contains("VALORANT Patch Notes 10.04"), "{ok}");
+        assert!(ok.contains("AevaStyleLol"), "{ok}");
         assert!(ok.contains(&format!("Release {APP_VERSION}")), "{ok}");
         assert!(ok.contains("X-Content-Type-Options: nosniff"), "{ok}");
 
