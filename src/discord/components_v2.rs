@@ -73,6 +73,17 @@ pub fn section(texts: Vec<Value>, accessory: Value) -> Value {
     })
 }
 
+pub fn thumbnail(url: impl Into<String>, description: Option<&str>) -> Value {
+    let mut obj = json!({
+        "type": 11,
+        "media": { "url": url.into() }
+    });
+    if let Some(desc) = description.filter(|d| !d.trim().is_empty()) {
+        obj["description"] = json!(truncate_with_ellipsis(desc, 256));
+    }
+    obj
+}
+
 pub fn media_gallery(image_urls: Vec<String>) -> Value {
     let items: Vec<Value> = image_urls
         .into_iter()
@@ -237,5 +248,23 @@ mod tests {
             5
         );
         assert_eq!(payload["allowed_mentions"]["roles"][0], "123");
+    }
+
+    #[test]
+    fn v2_thumbnail_sets_type_11_media_and_optional_description() {
+        let thumb = thumbnail(
+            "https://ddragon.leagueoflegends.com/cdn/16.24.1/img/profileicon/1.png",
+            Some("Summoner icon"),
+        );
+        assert_eq!(thumb["type"], 11);
+        assert_eq!(
+            thumb["media"]["url"],
+            "https://ddragon.leagueoflegends.com/cdn/16.24.1/img/profileicon/1.png"
+        );
+        assert_eq!(thumb["description"], "Summoner icon");
+
+        let bare = thumbnail("https://example.com/a.png", None);
+        assert_eq!(bare["type"], 11);
+        assert!(bare.get("description").is_none());
     }
 }

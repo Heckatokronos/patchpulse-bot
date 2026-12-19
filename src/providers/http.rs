@@ -74,6 +74,9 @@ impl SharedHttpClient {
                             status: status.as_u16(),
                         });
                     }
+                    if treat_auth_as_riot_err && status == StatusCode::NOT_FOUND {
+                        return Err(BotError::RiotNotFound);
+                    }
                     if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
                         && attempt + 1 < HTTP_MAX_RETRIES
                     {

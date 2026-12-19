@@ -7,7 +7,7 @@ use patchpulse_bot::discord::publisher::{DiscordPublisher, NewsDeliveryGate};
 use patchpulse_bot::discord::tts::clear_call_queue;
 use patchpulse_bot::models::{ClashPhaseEvent, Game, NewsArticle, NewsCategory};
 use patchpulse_bot::providers::text::{clean_rich_text, extract_steam_news_content};
-use patchpulse_bot::storage::{GuildSettings, StateStore};
+use patchpulse_bot::storage::{GuildSettings, LinkedLolProfile, StateStore};
 use serenity::all::{ChannelId, GuildId, MessageId, UserId};
 use serenity::http::HttpBuilder;
 use songbird::input::{Input, RawAdapter};
@@ -517,4 +517,34 @@ async fn unflushed_clash_event_prevents_duplicate_on_disk_failure() {
         sequence.push(item);
     }
     assert_eq!(sequence, ["event", "message", "message"]);
+}
+
+#[tokio::test]
+async fn linked_lol_profile_survives_restart_and_unlink() {
+    let tmp = scratch_dir();
+    let path = tmp.join("state.json");
+    let store = StateStore::load(&path).await;
+    let uid = UserId::new(123_456);
+
+    let linked = LinkedLolProfile {
+        game_name: "lolmak".into(),
+        tag_line: "noFF".into(),
+        platform: "ru".into(),
+    };
+    store
+        .set_user_lol_profile(uid, linked.clone())
+        .await
+        .unwrap();
+
+    let reloaded = StateStore::load(&path).await;
+    assert_eq!(reloaded.get_user_lol_profile(uid).await, Some(linked));
+
+    assert!(reloaded.remove_user_lol_profile(uid).await.unwrap());
+    assert!(
+        StateStore::load(&path)
+            .await
+            .get_user_lol_profile(uid)
+            .await
+            .is_none()
+    );
 }

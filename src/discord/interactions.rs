@@ -1,4 +1,5 @@
 use super::commands::diagnostics::{build_health_v2_components, build_status_v2_components};
+use super::commands::profile::{ProfileView, build_lol_profile_v2_components};
 use super::components_v2::{
     V2ButtonStyle, action_row, button_action, button_link, container, defer_v2_update,
     edit_v2_interaction_response, respond_v2_message, respond_v2_update, section, separator,
@@ -7,6 +8,7 @@ use super::components_v2::{
 use crate::error::Result;
 use crate::models::BotMetrics;
 use crate::providers::riot::RiotClient;
+use crate::providers::riot::profile::LolProfile;
 use crate::providers::text::{strip_trailing_ellipsis_line, truncate_with_ellipsis};
 use crate::storage::{BotLocale, PersistedLfgCard, StateStore};
 use chrono::Utc;
@@ -18,6 +20,8 @@ use serenity::all::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
@@ -27,9 +31,22 @@ pub const LFG_ACTION_LEAVE: &str = "leave";
 pub const LFG_TITLE_PREFIX: &str = "⚔️ Сбор команды на Clash: ";
 pub const REFRESH_STATUS_ID: &str = "pp_refresh:status";
 pub const REFRESH_HEALTH_ID: &str = "pp_refresh:health";
+pub const PROFILE_PREFIX: &str = "pp_prof:";
 
 const MAX_FULL_ARTICLES: usize = 100;
 const MAX_LFG_MESSAGES: usize = 200;
+const MAX_PROFILE_CARDS: usize = 100;
+const PROFILE_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+
+static PROFILE_CARD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+pub struct CachedProfileCard {
+    pub profile: LolProfile,
+    pub view: ProfileView,
+    pub locale: BotLocale,
+    pub last_refresh: Instant,
+}
 
 #[derive(Clone)]
 pub struct CachedArticle {
@@ -50,6 +67,13 @@ pub struct InteractionStore {
     articles: RwLock<ArticleRing>,
     lfg_locks: RwLock<HashMap<MessageId, Arc<Mutex<()>>>>,
     lfg_states: RwLock<LfgStateRing>,
+    profiles: RwLock<ProfileCardRing>,
+}
+
+#[derive(Default)]
+struct ProfileCardRing {
+    order: VecDeque<String>,
+    map: HashMap<String, CachedProfileCard>,
 }
 
 #[derive(Default)]
@@ -124,6 +148,33 @@ impl InteractionStore {
 
     pub async fn get_article_full(&self, id: &str) -> Option<CachedArticle> {
         self.articles.read().await.map.get(id).cloned()
+    }
+
+    pub async fn put_profile_card(&self, card: CachedProfileCard) -> String {
+        let seq = PROFILE_CARD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = Utc::now().timestamp() as u64;
+        let id = format!("{:x}{:x}", ts & 0xFFFF_FFFF, seq);
+
+        let mut guard = self.profiles.write().await;
+        if guard.order.len() >= MAX_PROFILE_CARDS
+            && let Some(old) = guard.order.pop_front()
+        {
+            guard.map.remove(&old);
+        }
+        guard.order.push_back(id.clone());
+        guard.map.insert(id.clone(), card);
+        id
+    }
+
+    pub async fn get_profile_card(&self, id: &str) -> Option<CachedProfileCard> {
+        self.profiles.read().await.map.get(id).cloned()
+    }
+
+    pub async fn update_profile_card(&self, id: &str, card: CachedProfileCard) {
+        let mut guard = self.profiles.write().await;
+        if guard.map.contains_key(id) {
+            guard.map.insert(id.to_string(), card);
+        }
     }
 
     pub async fn register_lfg(&self, message_id: MessageId, title: String) {
@@ -486,6 +537,136 @@ pub async fn handle_component_interaction(
     if custom_id == REFRESH_HEALTH_ID {
         let components = build_health_v2_components(metrics, state_store, riot, locale).await;
         respond_v2_update(&ctx.http, interaction, components).await?;
+        return Ok(());
+    }
+
+    if let Some(rest) = custom_id.strip_prefix(PROFILE_PREFIX)
+        && let Some((action, card_id)) = rest.split_once(':')
+    {
+        let Some(mut cached) = store.get_profile_card(card_id).await else {
+            let expired_msg = match locale {
+                BotLocale::Ru => {
+                    "Эта карточка профиля устарела в памяти — вызови `/profile lol` заново."
+                }
+                BotLocale::En => {
+                    "This profile card has expired from cache — please run `/profile lol` again."
+                }
+            };
+            respond_v2_message(
+                &ctx.http,
+                interaction,
+                vec![container(0x5865F2, vec![text_display(expired_msg)])],
+                true,
+            )
+            .await?;
+            return Ok(());
+        };
+
+        match action {
+            "ov" | "ch" => {
+                let next_view = if action == "ch" {
+                    ProfileView::Champions
+                } else {
+                    ProfileView::Overview
+                };
+                cached.view = next_view;
+                let components = build_lol_profile_v2_components(
+                    &cached.profile,
+                    card_id,
+                    next_view,
+                    cached.locale,
+                );
+                respond_v2_update(&ctx.http, interaction, components).await?;
+                store.update_profile_card(card_id, cached).await;
+            }
+            "rf" => {
+                let elapsed = cached.last_refresh.elapsed();
+                if elapsed < PROFILE_REFRESH_COOLDOWN {
+                    let wait_secs = (PROFILE_REFRESH_COOLDOWN - elapsed).as_secs().max(1);
+                    let cd_msg = match cached.locale {
+                        BotLocale::Ru => {
+                            format!("Профиль только что обновлялся — подожди {wait_secs} сек.")
+                        }
+                        BotLocale::En => {
+                            format!("This profile was just refreshed — please wait {wait_secs}s.")
+                        }
+                    };
+                    respond_v2_message(
+                        &ctx.http,
+                        interaction,
+                        vec![container(0xFEE75C, vec![text_display(cd_msg)])],
+                        true,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+
+                defer_v2_update(&ctx.http, interaction).await?;
+                match riot
+                    .fetch_lol_profile(
+                        &cached.profile.game_name,
+                        &cached.profile.tag_line,
+                        cached.profile.region,
+                        cached.locale,
+                    )
+                    .await
+                {
+                    Ok(fresh) => {
+                        cached.profile = fresh;
+                        cached.last_refresh = Instant::now();
+                        let components = build_lol_profile_v2_components(
+                            &cached.profile,
+                            card_id,
+                            cached.view,
+                            cached.locale,
+                        );
+                        edit_v2_interaction_response(&ctx.http, interaction, components).await?;
+                        store.update_profile_card(card_id, cached).await;
+                    }
+                    Err(e) => {
+                        let (err_head, retry_btn, back_btn) = match cached.locale {
+                            BotLocale::Ru => (
+                                "### ❌ Не удалось обновить профиль LoL",
+                                "🔄 Повторить",
+                                "⬅️ Назад",
+                            ),
+                            BotLocale::En => (
+                                "### ❌ Failed to refresh LoL profile",
+                                "🔄 Retry",
+                                "⬅️ Back",
+                            ),
+                        };
+                        let back_action = match cached.view {
+                            ProfileView::Overview => "ov",
+                            ProfileView::Champions => "ch",
+                        };
+                        let err_card = vec![container(
+                            0xED4245,
+                            vec![
+                                text_display(err_head),
+                                separator(true, 1),
+                                text_display(e.user_message(cached.locale)),
+                                separator(true, 1),
+                                action_row(vec![
+                                    button_action(
+                                        &format!("{PROFILE_PREFIX}rf:{card_id}"),
+                                        retry_btn,
+                                        V2ButtonStyle::Secondary,
+                                    ),
+                                    button_action(
+                                        &format!("{PROFILE_PREFIX}{back_action}:{card_id}"),
+                                        back_btn,
+                                        V2ButtonStyle::Secondary,
+                                    ),
+                                ]),
+                            ],
+                        )];
+                        edit_v2_interaction_response(&ctx.http, interaction, err_card).await?;
+                    }
+                }
+            }
+            _ => {}
+        }
         return Ok(());
     }
 

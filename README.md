@@ -19,7 +19,7 @@ High-performance Discord bot written in **Rust 2024** (`rustc 1.100+`, `aws-lc-r
 - **Interactive Discord Components v2:** compact cards with cover art, a `Read more` ephemeral modal for long changelogs, direct source links, in-place refresh buttons on `/status` and `/health`, and optional auto-threads for major patches.
 - **Per-Server Localization (EN / RU):** defaults to **English** (`en-us` / `en_US`). Admins can switch any server to **Russian** (`ru-ru` / `ru_RU`) anytime via `/language` or `/setup`, dynamically switching bot replies, localized error messages, LoL / VALORANT / Overwatch 2 feeds, Riot server status translations, and Data Dragon champion names.
 - **Clash Automation & LFG:** idempotently creates, reschedules, and cancels Discord Scheduled Events for Clash phases, posts lock-in reminders, and provides persistent `/clash_lfg` 5-role signup cards that survive bot restarts.
-- **Live Server Status & Champion Rotation:** `/status` for active Riot incidents & maintenance notices (filtering out archived, completed, and non-public entries), `/rotation` for weekly free standard and new-player champion pools, and reconnect-safe rotating Rich Presence with live patch numbers.
+- **Live Server Status, Champion Rotation & Player Profiles:** `/status` for active Riot incidents & maintenance notices (filtering out archived, completed, and non-public entries), `/rotation` for weekly free standard and new-player champion pools, `/profile lol` for interactive Components v2 League of Legends stat cards (Solo/Flex rank, level, challenges, top-4 mastery with portraits & OP.GG link, plus `/profile link`), and reconnect-safe rotating Rich Presence with live patch numbers.
 
 ### Low-Latency Voice TTS
 - **Streaming Synthesis (`edge-tts-daemon` + `Songbird 0.6`):** local HTTP daemon streams audio chunks over IPv4 (`~1.2s` start latency) into an async RAM buffer feeding Songbird's mono voice pipeline.
@@ -32,7 +32,7 @@ High-performance Discord bot written in **Rust 2024** (`rustc 1.100+`, `aws-lc-r
 
 ---
 
-## Slash Commands (13)
+## Slash Commands (14)
 
 | Command | Access | Description |
 |---|---|---|
@@ -43,6 +43,7 @@ High-performance Discord bot written in **Rust 2024** (`rustc 1.100+`, `aws-lc-r
 | `/health` | Admin | Ephemeral diagnostics: uptime, Riot API key health, Deadlock feed status, RAM cache, and `state.json` size |
 | `/status` | Everyone | Live League of Legends server status with an inline Refresh button and Riot Status link |
 | `/rotation` | Everyone | Weekly free League of Legends champion rotation (main pool & new-player pool) |
+| `/profile` | Everyone | Interactive League of Legends profile card (`/profile lol [riot_id] [region] [user]`, `/profile link`, `/profile unlink`) |
 | `/clash` | Everyone | Upcoming Clash tournament schedule with automatic Discord local timestamps |
 | `/clash_lfg` | Server | Interactive 5-role Clash signup card (`Top`, `Jungle`, `Mid`, `Bot`, `Support`) |
 | `/say <text>` | Server | Speak a phrase in your current voice channel |

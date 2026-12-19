@@ -1,4 +1,4 @@
-use super::RiotClient;
+use super::{DdragonCatalog, DdragonChampion, RiotClient};
 use crate::error::Result;
 use crate::models::ChampionRotation;
 use crate::storage::BotLocale;
@@ -23,6 +23,7 @@ struct DdragonChampions {
 
 #[derive(Deserialize)]
 struct DdragonChampionInfo {
+    id: String,
     key: String,
     name: String,
 }
@@ -58,14 +59,15 @@ impl RiotClient {
         let mut out = HashMap::with_capacity(locales.len());
 
         for &locale in locales {
-            let names = self.load_champion_names(locale).await;
+            let catalog = self.load_ddragon_catalog(locale).await;
             let resolve = |ids: &[i32]| -> Vec<String> {
                 let mut list: Vec<String> = ids
                     .iter()
                     .map(|id| {
-                        names
+                        catalog
+                            .champions
                             .get(id)
-                            .cloned()
+                            .map(|c| c.name.clone())
                             .unwrap_or_else(|| format!("Champion #{id}"))
                     })
                     .collect();
@@ -86,17 +88,17 @@ impl RiotClient {
         Ok(out)
     }
 
-    async fn load_champion_names(&self, bot_locale: BotLocale) -> HashMap<i32, String> {
+    pub(crate) async fn load_ddragon_catalog(&self, bot_locale: BotLocale) -> DdragonCatalog {
         const CHAMPION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
         let ddragon = bot_locale.ddragon_locale();
 
         let stale_fallback = {
-            let guard = self.champion_names.read().await;
-            if let Some((fetched_at, map)) = guard.get(ddragon) {
-                if !map.is_empty() && fetched_at.elapsed() < CHAMPION_CACHE_TTL {
-                    return map.clone();
+            let guard = self.champion_catalog.read().await;
+            if let Some((fetched_at, catalog)) = guard.get(ddragon) {
+                if !catalog.champions.is_empty() && fetched_at.elapsed() < CHAMPION_CACHE_TTL {
+                    return catalog.clone();
                 }
-                Some(map.clone())
+                Some(catalog.clone())
             } else {
                 None
             }
@@ -114,7 +116,7 @@ impl RiotClient {
         };
 
         let versions: Vec<String> = serde_json::from_str(&versions_raw).unwrap_or_default();
-        let Some(latest) = versions.first() else {
+        let Some(latest) = versions.first().cloned() else {
             return stale_fallback.unwrap_or_default();
         };
 
@@ -129,19 +131,29 @@ impl RiotClient {
             return stale_fallback.unwrap_or_default();
         };
 
-        let mut map = HashMap::with_capacity(parsed.data.len());
+        let mut champions = HashMap::with_capacity(parsed.data.len());
         for info in parsed.data.values() {
             if let Ok(id) = info.key.parse::<i32>() {
-                map.insert(id, info.name.clone());
+                champions.insert(
+                    id,
+                    DdragonChampion {
+                        id: info.id.clone(),
+                        name: info.name.clone(),
+                    },
+                );
             }
         }
 
-        if !map.is_empty() {
-            self.champion_names
+        if !champions.is_empty() {
+            let catalog = DdragonCatalog {
+                version: latest,
+                champions,
+            };
+            self.champion_catalog
                 .write()
                 .await
-                .insert(ddragon, (std::time::Instant::now(), map.clone()));
-            map
+                .insert(ddragon, (std::time::Instant::now(), catalog.clone()));
+            catalog
         } else {
             stale_fallback.unwrap_or_default()
         }

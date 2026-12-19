@@ -155,6 +155,13 @@ pub struct PersistedLfgCard {
     pub locale: BotLocale,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedLolProfile {
+    pub game_name: String,
+    pub tag_line: String,
+    pub platform: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuildSettings {
     #[serde(default)]
@@ -230,6 +237,8 @@ struct StateData {
     guilds: HashMap<GuildId, GuildSettings>,
     #[serde(default)]
     user_voices: HashMap<UserId, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    user_lol_profiles: HashMap<UserId, LinkedLolProfile>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     lfg_cards: HashMap<MessageId, PersistedLfgCard>,
 }
@@ -375,6 +384,40 @@ impl StateStore {
             .get(&user_id)
             .cloned()
             .unwrap_or_else(|| "ru-RU-DmitryNeural".to_string())
+    }
+
+    pub async fn set_user_lol_profile(
+        &self,
+        user_id: UserId,
+        profile: LinkedLolProfile,
+    ) -> Result<()> {
+        self.mutate_and_persist(|data| {
+            data.user_lol_profiles.insert(user_id, profile);
+        })
+        .await
+    }
+
+    pub async fn get_user_lol_profile(&self, user_id: UserId) -> Option<LinkedLolProfile> {
+        self.inner
+            .read()
+            .await
+            .user_lol_profiles
+            .get(&user_id)
+            .cloned()
+    }
+
+    pub async fn remove_user_lol_profile(&self, user_id: UserId) -> Result<bool> {
+        let exists = self
+            .inner
+            .read()
+            .await
+            .user_lol_profiles
+            .contains_key(&user_id);
+        if !exists {
+            return Ok(false);
+        }
+        self.mutate_and_persist(|data| data.user_lol_profiles.remove(&user_id).is_some())
+            .await
     }
 
     pub async fn get_lfg_card(&self, message_id: MessageId) -> Option<PersistedLfgCard> {

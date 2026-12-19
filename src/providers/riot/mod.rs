@@ -1,5 +1,6 @@
 pub mod clash;
 pub mod news;
+pub mod profile;
 pub mod rotation;
 pub mod status;
 
@@ -12,7 +13,19 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
 
-type ChampionNameCache = HashMap<&'static str, (Instant, HashMap<i32, String>)>;
+#[derive(Debug, Clone)]
+pub struct DdragonChampion {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DdragonCatalog {
+    pub version: String,
+    pub champions: HashMap<i32, DdragonChampion>,
+}
+
+type ChampionCatalogCache = HashMap<&'static str, (Instant, DdragonCatalog)>;
 
 #[derive(Clone)]
 pub struct RiotClient {
@@ -21,7 +34,7 @@ pub struct RiotClient {
     pub(crate) platform: String,
     pub(crate) news_locale: String,
     pub(crate) article_cache: Arc<RwLock<HashMap<String, (String, String)>>>,
-    pub(crate) champion_names: Arc<RwLock<ChampionNameCache>>,
+    pub(crate) champion_catalog: Arc<RwLock<ChampionCatalogCache>>,
 }
 
 impl RiotClient {
@@ -37,7 +50,7 @@ impl RiotClient {
             platform: platform.trim().to_lowercase(),
             news_locale: news_locale.trim().to_string(),
             article_cache: Arc::new(RwLock::new(HashMap::new())),
-            champion_names: Arc::new(RwLock::new(HashMap::new())),
+            champion_catalog: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 

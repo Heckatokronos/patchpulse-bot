@@ -1,6 +1,7 @@
 pub mod diagnostics;
 pub mod game;
 pub mod news;
+pub mod profile;
 pub mod setup;
 pub mod tts;
 
@@ -16,6 +17,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         news::clash(),
         news::clash_lfg(),
         news::rotation(),
+        profile::profile(),
         diagnostics::status(),
         diagnostics::health(),
         tts::voice(),

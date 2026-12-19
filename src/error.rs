@@ -21,6 +21,12 @@ pub enum BotError {
     #[error("Недействительный или истёкший Riot API Key (HTTP {status})")]
     RiotUnauthorized { status: u16 },
 
+    #[error("Данные не найдены в Riot API (HTTP 404)")]
+    RiotNotFound,
+
+    #[error("{ru}")]
+    Localized { ru: String, en: String },
+
     #[error("Ошибка парсинга ответа: {0}")]
     Parse(String),
 }
@@ -38,6 +44,8 @@ impl BotError {
                 Self::RiotUnauthorized { status } => {
                     format!("Invalid or expired Riot API Key (HTTP {status})")
                 }
+                Self::RiotNotFound => "Data not found in Riot API (HTTP 404)".to_string(),
+                Self::Localized { en, .. } => en.clone(),
                 Self::Parse(msg) => format!("Response parsing error: {msg}"),
             },
         }
