@@ -154,8 +154,9 @@ pub async fn setup(
 - Доступ к TTS: {}\n\
 - Авто-ветки под патчами: **{}**\n\
 - Фильтр новостей LoL: **{}**\n\
+- Канал Clash (текст): {}\n\
 - Голосовой канал Clash: {}\n\
-\n**Каналы игр** (настройка через `/game <игра>`):\n{}",
+\n**Каналы игр** (настройка через `/game lol news`, `/game lol clash`, `/game <игра>`):\n{}",
                 settings.locale.display_name(),
                 settings.locale.riot_news_locale(),
                 fmt_role(settings.patch_role, "*без пинга*"),
@@ -167,6 +168,7 @@ pub async fn setup(
                     "выкл"
                 },
                 filter_label,
+                fmt_ch(settings.clash_channel),
                 fmt_ch(settings.clash_voice_channel),
                 game_lines.join("\n"),
             )
@@ -184,8 +186,9 @@ pub async fn setup(
 - TTS access role: {}\n\
 - Auto-threads on patches: **{}**\n\
 - LoL news filter: **{}**\n\
+- Clash text channel: {}\n\
 - Clash voice channel: {}\n\
-\n**Game channels** (configure via `/game <game>`):\n{}",
+\n**Game channels** (configure via `/game lol news`, `/game lol clash`, `/game <game>`):\n{}",
                 settings.locale.display_name(),
                 settings.locale.riot_news_locale(),
                 fmt_role(settings.patch_role, "*no ping*"),
@@ -193,6 +196,7 @@ pub async fn setup(
                 fmt_role(settings.tts_role, "*everyone*"),
                 if settings.auto_threads { "on" } else { "off" },
                 filter_label,
+                fmt_ch(settings.clash_channel),
                 fmt_ch(settings.clash_voice_channel),
                 game_lines.join("\n"),
             )

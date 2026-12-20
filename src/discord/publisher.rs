@@ -362,7 +362,7 @@ impl<'a> DiscordPublisher<'a> {
             }
         }
 
-        if let Some(text_channel) = settings.lol_channel
+        if let Some(text_channel) = settings.clash_channel
             && !state.text_announced
         {
             match self
@@ -452,7 +452,7 @@ impl<'a> DiscordPublisher<'a> {
             self.create_clash_event(guild_id, voice_channel, event, settings.locale)
                 .await?;
         }
-        if let Some(text_channel) = settings.lol_channel {
+        if let Some(text_channel) = settings.clash_channel {
             self.send_clash_announcement(text_channel, settings.clash_role, event, settings.locale)
                 .await?;
         }
@@ -464,7 +464,7 @@ impl<'a> DiscordPublisher<'a> {
         settings: &GuildSettings,
         event: &ClashPhaseEvent,
     ) -> Result<()> {
-        let Some(text_channel) = settings.lol_channel else {
+        let Some(text_channel) = settings.clash_channel else {
             return Ok(());
         };
 

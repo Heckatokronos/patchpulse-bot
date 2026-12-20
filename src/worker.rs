@@ -288,7 +288,7 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
                     let Some(settings) = pctx.store.guild_settings(guild_id).await else {
                         continue;
                     };
-                    if settings.clash_voice_channel.is_none() && settings.lol_channel.is_none() {
+                    if settings.clash_voice_channel.is_none() && settings.clash_channel.is_none() {
                         continue;
                     }
 
@@ -308,7 +308,7 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
                     }
 
                     if should_remind
-                        && settings.lol_channel.is_some()
+                        && settings.clash_channel.is_some()
                         && !pctx.store.is_clash_reminded(guild_id, event.phase_id).await
                     {
                         if let Err(e) = pctx
@@ -346,7 +346,7 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
         let mut delivered = false;
         for &guild_id in pctx.guilds.keys() {
             if let Some(settings) = pctx.store.guild_settings(guild_id).await
-                && let Some(ch) = settings.lol_channel
+                && let Some(ch) = settings.lol_channel.or(settings.clash_channel)
                 && pctx
                     .publisher
                     .publish_riot_key_alert(ch, settings.locale)

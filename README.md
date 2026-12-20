@@ -37,7 +37,7 @@ High-performance Discord bot written in **Rust 2024** (`rustc 1.100+`, `aws-lc-r
 | Command | Access | Description |
 |---|---|---|
 | `/setup` | Admin | Server-wide settings: ping roles (`patch`, `clash`), TTS access role, auto-threads, and server language |
-| `/game` | Admin | Per-game channel binding: `/game lol` (+ Clash voice & LoL filter), `/game valorant`, `/game overwatch`, `/game deadlock`, `/game cs2`, `/game dota2`, and `/game list` |
+| `/game` | Admin | Per-game channel binding: `/game lol news`, `/game lol clash` (dedicated Clash text & optional voice channel), `/game valorant`, `/game overwatch`, `/game deadlock`, `/game cs2`, `/game dota2`, and `/game list` |
 | `/language` | Admin | Switch server language (`English` / `Russian`) for bot UI, error messages, and localized game feeds |
 | `/news` | Admin | Manually check or repost the latest updates for all games or a single game (with optional per-game cache reset) |
 | `/health` | Admin | Ephemeral diagnostics: uptime, Riot API key health, Deadlock feed status, RAM cache, and `state.json` size |

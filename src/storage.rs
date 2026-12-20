@@ -167,6 +167,8 @@ pub struct GuildSettings {
     #[serde(default)]
     pub locale: BotLocale,
     pub lol_channel: Option<ChannelId>,
+    #[serde(default)]
+    pub clash_channel: Option<ChannelId>,
     pub clash_voice_channel: Option<ChannelId>,
     pub deadlock_channel: Option<ChannelId>,
     #[serde(default)]

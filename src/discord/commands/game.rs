@@ -5,7 +5,7 @@ use crate::models::Game;
 use crate::storage::{BotLocale, LolNewsFilter};
 use serenity::all::{Channel, ChannelId};
 
-/// Configure news channels per game (or inspect bound channels with /game list)
+/// Configure news and event channels per game (or inspect bound channels with /game list)
 #[poise::command(
     slash_command,
     guild_only,
@@ -17,36 +17,44 @@ pub async fn game(_ctx: Context<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Configure League of Legends news, Clash voice channel, and news filter
-#[poise::command(slash_command, guild_only, required_permissions = "ADMINISTRATOR")]
-pub async fn lol(
+/// Configure League of Legends news and Clash channels separately
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_permissions = "ADMINISTRATOR",
+    subcommands("lol_news", "lol_clash"),
+    subcommand_required
+)]
+pub async fn lol(_ctx: Context<'_>) -> Result<(), BotError> {
+    Ok(())
+}
+
+/// Configure League of Legends patch notes, news, server status channel, and filter
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_permissions = "ADMINISTRATOR",
+    rename = "news"
+)]
+pub async fn lol_news(
     ctx: Context<'_>,
-    #[description = "Text channel for LoL news, Clash, and server status"]
+    #[description = "Text channel for LoL patch notes, news, and server status"]
     #[channel_types("Text")]
-    news_channel: Option<Channel>,
-    #[description = "Voice channel for scheduled Clash events"]
-    #[channel_types("Voice")]
-    clash_voice: Option<Channel>,
+    channel: Option<Channel>,
     #[description = "Which LoL news categories to publish"] lol_filter: Option<LolFilterChoice>,
-    #[description = "Unbind LoL news and Clash channels (default: false)"] disable: Option<bool>,
+    #[description = "Unbind LoL news channel (default: false)"] disable: Option<bool>,
 ) -> Result<(), BotError> {
     let guild_id = ctx.guild_id().expect("Guild-only command");
-    let disable_game = disable.unwrap_or(false);
+    let disable_news = disable.unwrap_or(false);
 
     let settings = ctx
         .data()
         .store
         .update_guild_settings(guild_id, |s| {
-            if disable_game {
+            if disable_news {
                 s.lol_channel = None;
-                s.clash_voice_channel = None;
-            } else {
-                if let Some(ch) = &news_channel {
-                    s.lol_channel = Some(ch.id());
-                }
-                if let Some(ch) = &clash_voice {
-                    s.clash_voice_channel = Some(ch.id());
-                }
+            } else if let Some(ch) = &channel {
+                s.lol_channel = Some(ch.id());
             }
             if let Some(filter) = lol_filter {
                 s.lol_news_filter = match filter {
@@ -71,12 +79,11 @@ pub async fn lol(
                 LolNewsFilter::PatchAndDevOnly => "Только патчноуты и разработка",
             };
             format!(
-                "**Настройки League of Legends:**\n\
-- Канал новостей, Clash и статуса: {}\n\
-- Голосовой канал Clash: {}\n\
-- Фильтр новостей: **{filter_label}**",
+                "**Настройки новостей League of Legends:**\n\
+- Канал новостей и статуса: {}\n\
+- Фильтр новостей: **{filter_label}**\n\
+-# Канал для событий Clash настраивается отдельно: `/game lol clash`",
                 fmt_ch(settings.lol_channel),
-                fmt_ch(settings.clash_voice_channel),
             )
         }
         BotLocale::En => {
@@ -85,14 +92,82 @@ pub async fn lol(
                 LolNewsFilter::PatchAndDevOnly => "Patch notes & dev blogs only",
             };
             format!(
-                "**League of Legends settings:**\n\
-- News, Clash & status channel: {}\n\
-- Clash voice channel: {}\n\
-- News filter: **{filter_label}**",
+                "**League of Legends news settings:**\n\
+- News & server status channel: {}\n\
+- News filter: **{filter_label}**\n\
+-# Clash events use a dedicated channel: `/game lol clash`",
                 fmt_ch(settings.lol_channel),
-                fmt_ch(settings.clash_voice_channel),
             )
         }
+    };
+
+    ctx.say(msg).await?;
+    Ok(())
+}
+
+/// Configure dedicated League of Legends Clash text channel (and optional voice event channel)
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_permissions = "ADMINISTRATOR",
+    rename = "clash"
+)]
+pub async fn lol_clash(
+    ctx: Context<'_>,
+    #[description = "Dedicated text channel for Clash announcements and lock-in reminders"]
+    #[channel_types("Text")]
+    channel: Option<Channel>,
+    #[description = "Optional voice channel for Discord Scheduled Events"]
+    #[channel_types("Voice")]
+    voice_channel: Option<Channel>,
+    #[description = "Disable Clash notifications and unbind Clash channels (default: false)"]
+    disable: Option<bool>,
+) -> Result<(), BotError> {
+    let guild_id = ctx.guild_id().expect("Guild-only command");
+    let disable_clash = disable.unwrap_or(false);
+
+    let settings = ctx
+        .data()
+        .store
+        .update_guild_settings(guild_id, |s| {
+            if disable_clash {
+                s.clash_channel = None;
+                s.clash_voice_channel = None;
+            } else {
+                if let Some(ch) = &channel {
+                    s.clash_channel = Some(ch.id());
+                }
+                if let Some(vch) = &voice_channel {
+                    s.clash_voice_channel = Some(vch.id());
+                }
+            }
+        })
+        .await?;
+
+    let locale = resolve_ctx_locale(ctx).await;
+    let empty = empty_channel_label(locale);
+    let fmt_ch = |id: Option<ChannelId>| {
+        id.map(|c| format!("<#{c}>"))
+            .unwrap_or_else(|| empty.to_string())
+    };
+
+    let msg = match (locale, disable_clash) {
+        (BotLocale::Ru, true) => "✅ Уведомления и каналы **Clash** отключены.".to_string(),
+        (BotLocale::Ru, false) => format!(
+            "**Настройки League of Legends · Clash:**\n\
+- Текстовый канал Clash (анонсы и напоминания): {}\n\
+- Голосовой канал для Discord-событий (опц.): {}",
+            fmt_ch(settings.clash_channel),
+            fmt_ch(settings.clash_voice_channel),
+        ),
+        (BotLocale::En, true) => "✅ **Clash** notifications and channels disabled.".to_string(),
+        (BotLocale::En, false) => format!(
+            "**League of Legends · Clash settings:**\n\
+- Clash text channel (announcements & reminders): {}\n\
+- Clash voice channel for Scheduled Events (optional): {}",
+            fmt_ch(settings.clash_channel),
+            fmt_ch(settings.clash_voice_channel),
+        ),
     };
 
     ctx.say(msg).await?;
@@ -159,7 +234,7 @@ pub async fn dota2(
     configure_simple_game(ctx, Game::Dota2, news_channel, disable).await
 }
 
-/// Show all configured game news channels on this server
+/// Show all configured game news and Clash channels on this server
 #[poise::command(slash_command, guild_only, required_permissions = "ADMINISTRATOR")]
 pub async fn list(ctx: Context<'_>) -> Result<(), BotError> {
     let guild_id = ctx.guild_id().expect("Guild-only command");
@@ -185,18 +260,22 @@ pub async fn list(ctx: Context<'_>) -> Result<(), BotError> {
         ));
     }
 
-    let clash_ch = settings
+    let clash_text_ch = settings
+        .clash_channel
+        .map(|c| format!("<#{c}>"))
+        .unwrap_or_else(|| empty.to_string());
+    let clash_voice_ch = settings
         .clash_voice_channel
         .map(|c| format!("<#{c}>"))
         .unwrap_or_else(|| empty.to_string());
 
     let msg = match locale {
         BotLocale::Ru => format!(
-            "**Привязанные каналы игр:**\n{}\n- 🏆 **Голосовой канал Clash**: {clash_ch}\n-# Настройка канала: `/game <игра> news_channel:#канал`",
+            "**Привязанные каналы игр:**\n{}\n- 🏆 **LoL Clash (текст)**: {clash_text_ch}\n- 🎙️ **LoL Clash (войс, опц.)**: {clash_voice_ch}\n-# Настройка: `/game lol news`, `/game lol clash` или `/game <игра>`",
             lines.join("\n")
         ),
         BotLocale::En => format!(
-            "**Configured game channels:**\n{}\n- 🏆 **Clash voice channel**: {clash_ch}\n-# Configure a game: `/game <game> news_channel:#channel`",
+            "**Configured game channels:**\n{}\n- 🏆 **LoL Clash (text)**: {clash_text_ch}\n- 🎙️ **LoL Clash (voice, optional)**: {clash_voice_ch}\n-# Configure via `/game lol news`, `/game lol clash`, or `/game <game>`",
             lines.join("\n")
         ),
     };

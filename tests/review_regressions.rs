@@ -250,8 +250,8 @@ async fn clash_retry_must_not_create_a_second_event() {
     let store = StateStore::load(tmp.join("state.json")).await;
     let guild = GuildId::new(1);
     let settings = GuildSettings {
+        clash_channel: Some(ChannelId::new(3)),
         clash_voice_channel: Some(ChannelId::new(2)),
-        lol_channel: Some(ChannelId::new(3)),
         ..Default::default()
     };
     let event = ClashPhaseEvent {
@@ -488,8 +488,8 @@ async fn unflushed_clash_event_prevents_duplicate_on_disk_failure() {
 
     let guild = GuildId::new(1);
     let settings = GuildSettings {
+        clash_channel: Some(ChannelId::new(3)),
         clash_voice_channel: Some(ChannelId::new(2)),
-        lol_channel: Some(ChannelId::new(3)),
         ..Default::default()
     };
     let event = ClashPhaseEvent {
@@ -546,5 +546,91 @@ async fn linked_lol_profile_survives_restart_and_unlink() {
             .get_user_lol_profile(uid)
             .await
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn clash_does_not_leak_into_lol_news_channel() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let local_server = tokio::spawn(async move {
+        while let Ok((_socket, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let tmp = scratch_dir();
+    let store = StateStore::load(tmp.join("state.json")).await;
+    let guild = GuildId::new(1);
+    let settings = GuildSettings {
+        lol_channel: Some(ChannelId::new(3)),
+        clash_channel: None,
+        clash_voice_channel: None,
+        ..Default::default()
+    };
+    let event = ClashPhaseEvent {
+        phase_id: 77,
+        cup_title: "IsolatedCup".into(),
+        registration_time: Utc::now(),
+        start_time: Utc::now() + Span::hours(1),
+    };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let http = HttpBuilder::new("local-fixture")
+        .ratelimiter_disabled(true)
+        .proxy(endpoint)
+        .build();
+    let publisher = DiscordPublisher::new(&http);
+
+    publisher
+        .publish_clash_idempotent(guild, &settings, &store, &event)
+        .await
+        .unwrap();
+    publisher
+        .publish_clash_reminder(&settings, &event)
+        .await
+        .unwrap();
+
+    local_server.abort();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "События Clash не должны отправляться в канал новостей LoL"
+    );
+}
+
+#[test]
+fn game_command_exposes_lol_news_and_lol_clash_subcommand_group() {
+    let cmds = poise::builtins::create_application_commands(
+        &patchpulse_bot::discord::commands::all_commands(),
+    );
+    let serialized = serde_json::to_value(&cmds).unwrap();
+    let game_cmd = serialized
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "game")
+        .expect("Команда /game должна существовать");
+    let options = game_cmd["options"].as_array().unwrap();
+    let lol_group = options
+        .iter()
+        .find(|o| o["name"] == "lol")
+        .expect("Подгруппа /game lol должна существовать");
+    // Discord ApplicationCommandOptionType::SubCommandGroup == 2
+    assert_eq!(lol_group["type"], 2);
+    let sub_names: Vec<&str> = lol_group["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["name"].as_str())
+        .collect();
+    assert!(
+        sub_names.contains(&"news"),
+        "Ожидается /game lol news: {sub_names:?}"
+    );
+    assert!(
+        sub_names.contains(&"clash"),
+        "Ожидается /game lol clash: {sub_names:?}"
     );
 }
