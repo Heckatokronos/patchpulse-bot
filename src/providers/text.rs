@@ -1551,8 +1551,10 @@ mod tests {
             "Champion mastery milestones will now unlock seasonal borders directly on the loading screen without extra blue essence costs. More design reasoning follows in this paragraph to simulate a real Riot dev blog post.",
             "Anti-smurf detection receives a new behavioral signal that flags account sharing within five ranked games. Additional telemetry details explain how false positives are audited every patch cycle.",
             "Clash tournaments move to a bi-weekly cadence starting next split so teams can plan rosters ahead of time. More schedule details and trophy rewards are listed at the end of the post.",
+            "Behavioral honour rewards are also moving to a unified track so consistent sportsmanship unlocks seasonal skins and recall animations automatically across every queue. Full reward tables and regional rollout dates will be shared before the next split begins.",
         ]
         .join("\n");
+        assert!(long_essay.chars().count() >= 950);
 
         let summary = build_article_highlights(&long_essay, "/dev: Matchmaking Update", 4).unwrap();
         let bullets: Vec<&str> = summary.lines().collect();
