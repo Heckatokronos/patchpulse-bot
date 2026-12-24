@@ -545,6 +545,308 @@ pub fn strip_trailing_ellipsis_line(text: &str) -> (String, bool) {
     }
 }
 
+fn is_summary_fluff_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed == "…" || trimmed == "..." {
+        return true;
+    }
+    let lower = trimmed.to_lowercase().replace(['’', '‘', '`'], "'");
+    if is_ui_boilerplate(&lower) {
+        return true;
+    }
+    // Подписи авторов Riot в начале/конце патчноутов: `Austin "Riot wroadie" Wright`
+    if trimmed.chars().count() < 80
+        && (lower.contains("\"riot ") || lower.contains("«riot ") || lower.contains("'riot "))
+    {
+        return true;
+    }
+    // Типовые ссылки на вики и промо-рассылки
+    lower.contains("community-run wiki")
+        || lower.contains("looking for more information on all things")
+        || lower.contains("подпишитесь на рассылку")
+        || lower.contains("subscribe to our newsletter")
+        || lower.starts_with("автор:")
+        || lower.starts_with("by riot ")
+}
+
+fn is_wrapper_heading(heading: &str, article_title: &str) -> bool {
+    let h_norm = heading.trim().trim_end_matches(':').to_lowercase();
+    let t_norm = article_title.trim().to_lowercase();
+    if h_norm.is_empty() || h_norm == t_norm {
+        return true;
+    }
+    matches!(
+        h_norm.as_str(),
+        "patch highlights"
+            | "краткий обзор патча"
+            | "краткий обзор"
+            | "table of contents"
+            | "содержание"
+            | "оглавление"
+            | "overview"
+            | "обзор"
+            | "related articles"
+            | "похожие статьи"
+    )
+}
+
+fn clamp_at_word_boundary(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let cut: String = text.chars().take(max_chars - 1).collect();
+    let trimmed = cut
+        .rfind(' ')
+        .filter(|&idx| idx > cut.len() / 2)
+        .map(|idx| &cut[..idx])
+        .unwrap_or(&cut);
+    format!(
+        "{}…",
+        trimmed.trim_end_matches([' ', ',', ';', ':', '-', '–', '—'])
+    )
+}
+
+/// Извлекает первое законченное предложение из текста, не ломаясь на номерах патчей (`26.24`)
+/// и коротких сокращениях (`т.д.`, `e.g.`, `vs.`), и ограничивает длину по границе слова.
+fn extract_first_sentence(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(['•', '-', '–', '—', ' '])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let chars: Vec<char> = cleaned.chars().collect();
+    let len = chars.len();
+    let mut sentence_end: Option<usize> = None;
+
+    for i in 0..len {
+        let ch = chars[i];
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        // Пропускаем числа с точкой вроде `26.24` или `1.5`
+        if ch == '.'
+            && i > 0
+            && chars[i - 1].is_ascii_digit()
+            && i + 1 < len
+            && chars[i + 1].is_ascii_digit()
+        {
+            continue;
+        }
+        let at_end = i + 1 == len;
+        let followed_by_space = i + 1 < len && chars[i + 1].is_whitespace();
+        if !at_end && !followed_by_space {
+            continue;
+        }
+        // Пропускаем короткие сокращения (`т.д.`, `e.g.`, `vs.`)
+        if ch == '.' {
+            let prefix_word: String = chars[..i]
+                .iter()
+                .rev()
+                .take_while(|c| !c.is_whitespace())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let pw_lower = prefix_word.to_lowercase();
+            if prefix_word.chars().count() <= 2
+                || matches!(
+                    pw_lower.as_str(),
+                    "т.д" | "т.п" | "e.g" | "i.e" | "vs" | "dr" | "mr"
+                )
+            {
+                continue;
+            }
+        }
+        // Не останавливаемся на совсем коротком приветствии вроде `Привет!` если дальше есть текст
+        if i + 1 < 28 && !at_end {
+            continue;
+        }
+        sentence_end = Some(i + 1);
+        break;
+    }
+
+    let candidate = match sentence_end {
+        Some(end) => chars[..end].iter().collect::<String>(),
+        None => cleaned,
+    };
+
+    clamp_at_word_boundary(candidate.trim(), max_chars)
+}
+
+fn unwrap_bold_subhead(line: &str) -> Option<&str> {
+    let inner = line.trim().strip_prefix("**")?.strip_suffix("**")?.trim();
+    if inner.is_empty()
+        || inner.contains("**")
+        || inner.chars().count() > 34
+        || inner.ends_with(['.', '!', '?'])
+    {
+        return None;
+    }
+    Some(inner)
+}
+
+/// Строит детерминированную краткую выжимку (3–4 буллита) для длинных `/dev`-статей и патчноутов
+/// без использования LLM: опирается на реальные заголовки `###`, списки правок и абзацы.
+/// Возвращает `None`, если текст слишком короткий или из него не собирается качественная выжимка.
+pub fn build_article_highlights(
+    full_text: &str,
+    article_title: &str,
+    max_bullets: usize,
+) -> Option<String> {
+    const MIN_SUMMARY_SOURCE_CHARS: usize = 950;
+    let limit = max_bullets.clamp(2, 6);
+
+    if full_text.chars().count() < MIN_SUMMARY_SOURCE_CHARS {
+        return None;
+    }
+
+    // Проход 1: структурные секции `### Заголовок` -> краткая суть раздела
+    let mut sections: Vec<(Option<String>, Vec<&str>)> = Vec::new();
+    let mut current_heading: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    for raw_line in full_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || is_summary_fluff_line(line) {
+            continue;
+        }
+        if let Some(h) = line.strip_prefix("### ") {
+            if current_heading.is_some() || !current_lines.is_empty() {
+                sections.push((current_heading.take(), std::mem::take(&mut current_lines)));
+            }
+            let clean_h = h
+                .trim()
+                .trim_start_matches("**")
+                .trim_end_matches("**")
+                .trim_end_matches(':')
+                .trim()
+                .to_string();
+            current_heading = Some(clean_h);
+        } else {
+            current_lines.push(line);
+        }
+    }
+    if current_heading.is_some() || !current_lines.is_empty() {
+        sections.push((current_heading, current_lines));
+    }
+
+    let mut section_bullets: Vec<String> = Vec::new();
+    let mut seen_headings: Vec<String> = Vec::new();
+
+    for (heading_opt, lines) in &sections {
+        if section_bullets.len() >= limit {
+            break;
+        }
+        let Some(heading) = heading_opt else {
+            continue;
+        };
+        if is_wrapper_heading(heading, article_title) || lines.is_empty() {
+            continue;
+        }
+        let h_key = heading.to_lowercase();
+        if seen_headings.contains(&h_key) {
+            continue;
+        }
+
+        // Если внутри секции перечислены подзаголовки сущностей (например, чемпионы/агенты `**Vayne**`)
+        let mut subheads: Vec<&str> = Vec::new();
+        for &l in lines {
+            if let Some(sub) = unwrap_bold_subhead(l)
+                && !subheads
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(sub))
+            {
+                subheads.push(sub);
+            }
+        }
+
+        let summary_text = if subheads.len() >= 2 {
+            let shown = subheads
+                .iter()
+                .take(5)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if subheads.len() > 5 {
+                format!("{shown}…")
+            } else {
+                shown
+            }
+        } else {
+            let Some(first_body) = lines
+                .iter()
+                .copied()
+                .find(|l| unwrap_bold_subhead(l).is_none() && l.chars().count() >= 18)
+                .or_else(|| lines.first().copied())
+            else {
+                continue;
+            };
+            let snippet = extract_first_sentence(first_body, 145);
+            if snippet.is_empty() {
+                continue;
+            }
+            snippet
+        };
+
+        let clean_heading = clamp_at_word_boundary(heading, 55);
+        seen_headings.push(h_key);
+        section_bullets.push(format!("• **{clean_heading}:** {summary_text}"));
+    }
+
+    if section_bullets.len() >= 2 {
+        return Some(section_bullets.join("\n"));
+    }
+
+    // Проход 2: явный список буллитов `• ...` (если в тексте нет `###`-заголовков)
+    let mut flat_bullets: Vec<String> = Vec::new();
+    for raw_line in full_text.lines() {
+        if flat_bullets.len() >= limit {
+            break;
+        }
+        let line = raw_line.trim();
+        if let Some(item) = line.strip_prefix("• ").or_else(|| line.strip_prefix("- "))
+            && !is_summary_fluff_line(item)
+            && item.chars().count() >= 18
+        {
+            let snippet = extract_first_sentence(item, 155);
+            if !snippet.is_empty() && !flat_bullets.iter().any(|b| b == &snippet) {
+                flat_bullets.push(snippet);
+            }
+        }
+    }
+    if flat_bullets.len() >= 3 {
+        let formatted: Vec<String> = flat_bullets.into_iter().map(|b| format!("• {b}")).collect();
+        return Some(formatted.join("\n"));
+    }
+
+    // Проход 3: длинный `/dev`-лонгрид без подзаголовков — первые предложения ключевых абзацев
+    let mut para_bullets: Vec<String> = Vec::new();
+    for raw_line in full_text.lines() {
+        if para_bullets.len() >= limit {
+            break;
+        }
+        let line = raw_line.trim();
+        if line.starts_with("### ") || is_summary_fluff_line(line) || line.chars().count() < 45 {
+            continue;
+        }
+        let snippet = extract_first_sentence(line, 160);
+        if snippet.chars().count() >= 24 && !para_bullets.iter().any(|b| b == &snippet) {
+            para_bullets.push(snippet);
+        }
+    }
+    if para_bullets.len() >= 3 {
+        let formatted: Vec<String> = para_bullets.into_iter().map(|b| format!("• {b}")).collect();
+        return Some(formatted.join("\n"));
+    }
+
+    None
+}
+
 /// Преобразует BBCode-ссылки `[url=https://...]Текст[/url]` в Markdown-ссылки Discord.
 fn convert_bbcode_urls(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -1197,5 +1499,76 @@ mod tests {
         );
         assert!(!cleaned.contains("ПОГАСИТЬ КОД"), "{cleaned}");
         assert!(!cleaned.contains("ИГРАТЬ БЕСПЛАТНО"), "{cleaned}");
+    }
+
+    #[test]
+    fn build_article_highlights_extracts_sections_and_subheads_for_long_patches() {
+        let filler =
+            "Дополнительные детали правок и объяснения разработчиков для контекста обновления. "
+                .repeat(14);
+        let full = format!(
+            "Happy holidays, gamers! {filler}\n\
+            Austin \"Riot wroadie\" Wright\n\
+            ### Patch Highlights\n\
+            ### Champions\n\
+            **Vayne**\n\
+            Base AD increased from 60 to 62.\n\
+            **Ahri**\n\
+            Q mana cost reduced across all ranks.\n\
+            **Jinx**\n\
+            Attack speed growth adjusted.\n\
+            ### Ranked Regalia\n\
+            Loading screen crests now update dynamically after each split milestone. Additional details follow in the breakdown.\n\
+            ### Min Spec Update\n\
+            Minimum system requirements are updating next year for smoother performance across older GPUs.\n\
+            ### Bugfixes\n\
+            Fixed a rare crash when reconnecting during Clash lock-in."
+        );
+
+        let summary = build_article_highlights(&full, "Patch 26.24 Notes", 4).unwrap();
+        let bullets: Vec<&str> = summary.lines().collect();
+        assert_eq!(bullets.len(), 4, "{summary}");
+        assert!(
+            bullets[0].contains("**Champions:** Vayne, Ahri, Jinx"),
+            "{summary}"
+        );
+        assert!(
+            bullets[1].contains("**Ranked Regalia:** Loading screen crests now update dynamically"),
+            "{summary}"
+        );
+        assert!(bullets[2].contains("**Min Spec Update:**"), "{summary}");
+        assert!(bullets[3].contains("**Bugfixes:**"), "{summary}");
+        assert!(!summary.contains("Riot wroadie"), "{summary}");
+    }
+
+    #[test]
+    fn build_article_highlights_handles_long_dev_essay_and_skips_short_posts() {
+        let short = "### Quick Update\nShort announcement under 200 characters.";
+        assert!(build_article_highlights(short, "Quick Update", 4).is_none());
+
+        let long_essay = [
+            "We are reworking matchmaking queues in version 26.24 to cut average wait times by 25% across Emerald and Diamond. Extra explanation padding to make the dev blog realistic and sufficiently detailed for summarization.",
+            "Champion mastery milestones will now unlock seasonal borders directly on the loading screen without extra blue essence costs. More design reasoning follows in this paragraph to simulate a real Riot dev blog post.",
+            "Anti-smurf detection receives a new behavioral signal that flags account sharing within five ranked games. Additional telemetry details explain how false positives are audited every patch cycle.",
+            "Clash tournaments move to a bi-weekly cadence starting next split so teams can plan rosters ahead of time. More schedule details and trophy rewards are listed at the end of the post.",
+        ]
+        .join("\n");
+
+        let summary = build_article_highlights(&long_essay, "/dev: Matchmaking Update", 4).unwrap();
+        let bullets: Vec<&str> = summary.lines().collect();
+        assert_eq!(bullets.len(), 4, "{summary}");
+        assert!(
+            bullets[0].contains("26.24"),
+            "Must not break on version dot: {summary}"
+        );
+        assert!(
+            bullets[1].starts_with("• Champion mastery milestones"),
+            "{summary}"
+        );
+        assert!(
+            bullets[2].starts_with("• Anti-smurf detection"),
+            "{summary}"
+        );
+        assert!(bullets[3].starts_with("• Clash tournaments"), "{summary}");
     }
 }

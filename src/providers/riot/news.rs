@@ -1,7 +1,7 @@
 use super::RiotClient;
 use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
-use crate::providers::text::{clean_rich_text, is_ui_boilerplate};
+use crate::providers::text::{build_article_highlights, clean_rich_text, is_ui_boilerplate};
 use crate::storage::BotLocale;
 use serde_json::Value;
 
@@ -65,7 +65,10 @@ impl RiotClient {
                 continue;
             }
 
-            if let Ok((short_desc, full_desc)) = self.fetch_article_summary(&article.url).await {
+            if let Ok((short_desc, full_desc)) = self
+                .fetch_article_summary(&article.url, &article.title, article.category)
+                .await
+            {
                 if !short_desc.is_empty() {
                     article.description = short_desc.clone();
                     article.full_description = full_desc.clone();
@@ -87,7 +90,12 @@ impl RiotClient {
         Ok(articles)
     }
 
-    async fn fetch_article_summary(&self, article_url: &str) -> Result<(String, String)> {
+    async fn fetch_article_summary(
+        &self,
+        article_url: &str,
+        article_title: &str,
+        category: NewsCategory,
+    ) -> Result<(String, String)> {
         let html = self.get_text_with_retry(article_url, false).await?;
         let mut paragraphs = Vec::new();
 
@@ -96,9 +104,15 @@ impl RiotClient {
         }
 
         let combined = paragraphs.join("\n\n");
-        let short_clean = clean_rich_text(&combined, 900, false, true);
-        if !short_clean.is_empty() {
-            let full_clean = clean_rich_text(&combined, 3900, false, true);
+        let full_clean = clean_rich_text(&combined, 3900, false, true);
+        if !full_clean.is_empty() {
+            let short_clean =
+                if matches!(category, NewsCategory::PatchNotes | NewsCategory::DevBlog) {
+                    build_article_highlights(&full_clean, article_title, 4)
+                        .unwrap_or_else(|| clean_rich_text(&combined, 900, false, true))
+                } else {
+                    clean_rich_text(&combined, 900, false, true)
+                };
             return Ok((short_clean, full_clean));
         }
 
@@ -220,7 +234,7 @@ fn is_non_article_blade(map: &serde_json::Map<String, Value>) -> bool {
 }
 
 fn collect_body_html(val: &Value, out: &mut Vec<String>) {
-    if out.iter().map(|s| s.len()).sum::<usize>() > 8000 {
+    if out.iter().map(|s| s.len()).sum::<usize>() > 24_000 {
         return;
     }
     match val {
@@ -229,10 +243,30 @@ fn collect_body_html(val: &Value, out: &mut Vec<String>) {
                 return;
             }
             if let Some(body) = map.get("body").and_then(|v| v.as_str())
-                && (body.contains("<p") || body.contains("<li"))
+                && (body.contains("<p")
+                    || body.contains("<li")
+                    || body.contains("<h2")
+                    || body.contains("<h3"))
                 && !is_ui_boilerplate(body)
             {
-                out.push(body.to_string());
+                let has_inline_heading = body.contains("<h1")
+                    || body.contains("<h2")
+                    || body.contains("<h3")
+                    || body.contains("<h4");
+                if !has_inline_heading
+                    && let Some(blade_title) = map
+                        .get("title")
+                        .or_else(|| map.get("header").and_then(|h| h.get("title")))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                    && !blade_title.is_empty()
+                    && blade_title.chars().count() <= 80
+                    && !is_ui_boilerplate(blade_title)
+                {
+                    out.push(format!("<h3>{blade_title}</h3>\n{body}"));
+                } else {
+                    out.push(body.to_string());
+                }
             }
             for (k, v) in map {
                 if !is_non_article_key(k) {
@@ -405,5 +439,22 @@ mod tests {
         collect_body_html(&data, &mut out);
         assert_eq!(out.len(), 1);
         assert!(out[0].contains("Agent balance tweaks"));
+    }
+
+    #[test]
+    fn collect_body_html_attaches_blade_title_when_body_has_no_heading() {
+        let data = serde_json::json!({
+            "blades": [
+                {
+                    "type": "articleRichText",
+                    "title": "Ranked Regalia",
+                    "body": "<p>Crests update after every split milestone.</p>"
+                }
+            ]
+        });
+        let mut out = Vec::new();
+        collect_body_html(&data, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].starts_with("<h3>Ranked Regalia</h3>"), "{}", out[0]);
     }
 }
