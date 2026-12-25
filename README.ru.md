@@ -28,7 +28,7 @@
 
 ### Опциональный read-only Web API
 - Слушает строго loopback (`127.0.0.1` / `::1`), принимает только `GET`, проверяет заголовок `X-Internal-Token` в постоянном времени.
-- Отдаёт `/api/v1/public/health` и `/api/v1/public/overview?locale=en|ru` с публичным снимком (аптайм, число серверов, новости всех 6 игр, статус, ротация, расписание Clash и локализованный `changelog.json`) — без Discord ID, секретов и текстов TTS.
+- Отдаёт `/api/v1/public/health` и `/api/v1/public/overview?locale=en|ru` с публичным снимком (аптайм, число серверов, новости всех 6 игр, статус, ротация, опциональный `featured_profile`, расписание Clash и локализованный `changelog.json`) — без Discord ID, секретов и текстов TTS.
 
 ---
 
@@ -60,7 +60,7 @@
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `DISCORD_TOKEN` | *(обязательно)* | Токен Discord-бота |
-| `RIOT_API_KEY` | *(обязательно)* | Ключ Riot Games Developer API (для `/status`, `/clash` и `/rotation` в LoL) |
+| `RIOT_API_KEY` | *(обязательно)* | Ключ Riot Games Developer API (для `/status`, `/clash`, `/rotation` и `/profile` в LoL) |
 | `RIOT_PLATFORM` | `ru` | Регион платформы Riot (`ru`, `euw1`, `na1` и др.) |
 | `RIOT_NEWS_LOCALE` | `en-us` | Резервная локаль новостей (`en-us`, `ru-ru`; на серверах переопределяется через `/language`) |
 | `STATE_PATH` | `state.json` | Путь к файлу хранения настроек серверов, LFG-карточек и голосов |
@@ -69,13 +69,16 @@
 | `NEWS_FETCH_LIMIT` | `5` | Количество проверяемых новостей на игру за один цикл |
 | `CLASH_REMIND_MINS` | `35` | За сколько минут до старта отправлять напоминание о Clash |
 | `TTS_DAEMON_URL` | `http://127.0.0.1:8765/tts` | URL локального HTTP-демона `edge-tts` |
+| `TTS_DAEMON_TOKEN` | *(пусто = выкл)* | Опциональный общий токен `X-Internal-Token` для защиты локального `edge-tts-daemon` |
 | `EDGE_TTS_BIN` | `edge-tts` | Путь к CLI-бинарнику (резервный фолбэк при недоступности демона) |
 | `TTS_RATE` | `+0%` | Темп речи (`+0%` — естественная скорость) |
-| `TTS_TIMEOUT_SECS` | `12` | Таймаут генерации речи (сек) |
+| `TTS_TIMEOUT_SECS` | `16` | Таймаут генерации речи (сек) |
 | `TTS_MAX_CHARS` | `500` | Максимальная длина одного сообщения для озвучки |
 | `TTS_IDLE_TIMEOUT_SECS` | `900` | Таймаут автовыхода из неактивного войс-канала (сек) |
 | `WEB_API_BIND` | `127.0.0.1:8766` | Loopback-адрес опционального read-only API для сайта |
 | `WEB_API_TOKEN` | *(пусто = выкл)* | Длинный случайный токен для включения локального Web API (`X-Internal-Token`) |
+| `WEB_DEMO_LOL_PROFILE` | `AevaStyleLol#Hecka` | Профиль LoL (`Name#TAG`) для вкладки `/profile` на сайте (`off` — отключить) |
+| `WEB_DEMO_LOL_REGION` | `RIOT_PLATFORM` | Регион для `WEB_DEMO_LOL_PROFILE` (`ru`, `euw1`, `na1` и др.) |
 
 ---
 

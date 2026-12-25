@@ -1,0 +1,21 @@
+[Unit]
+Description=PatchPulse Discord Bot
+After=network-online.target edge-tts-daemon.service
+Wants=network-online.target edge-tts-daemon.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/patchpulse-bot
+EnvironmentFile=/opt/patchpulse-bot/.env
+ExecStart=/opt/patchpulse-bot/patchpulse-bot
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+MemoryMax=256M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/patchpulse-bot
+
+[Install]
+WantedBy=multi-user.target

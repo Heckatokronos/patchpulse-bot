@@ -37,12 +37,20 @@ struct PollContext<'a> {
     metrics: &'a BotMetrics,
     public_snapshot: &'a PublicSnapshot,
     guilds: &'a HashMap<GuildId, GuildSettings>,
+    shutdown_rx: &'a watch::Receiver<bool>,
 }
 
 impl<'a> PollContext<'a> {
+    fn is_shutting_down(&self) -> bool {
+        *self.shutdown_rx.borrow()
+    }
+
     async fn deliver_to_guilds(&self, game: Game, articles: &[NewsArticle]) {
         let label = game.meta().short_name;
         for &guild_id in self.guilds.keys() {
+            if self.is_shutting_down() {
+                break;
+            }
             if let Err(e) = self
                 .publisher
                 .deliver_news_for_guild(
@@ -67,6 +75,9 @@ impl<'a> PollContext<'a> {
     ) {
         let label = game.meta().short_name;
         for &guild_id in self.guilds.keys() {
+            if self.is_shutting_down() {
+                break;
+            }
             let locale = self.store.guild_locale(guild_id).await;
             let Some(articles) = news_by_locale.get(&locale) else {
                 continue;
@@ -144,29 +155,24 @@ pub async fn run_background_poller(
             metrics: &metrics,
             public_snapshot: &public_snapshot,
             guilds: &guilds,
+            shutdown_rx: &shutdown_rx,
         };
 
-        let poll_fut = async {
-            tokio::join!(
-                poll_lol(&pctx),
-                poll_valorant(&pctx),
-                poll_overwatch(&pctx),
-                poll_deadlock(&pctx),
-                poll_steam_game(&pctx, Game::CounterStrike2),
-                poll_steam_game(&pctx, Game::Dota2),
-            )
-        };
+        // Не прерываем активную транзакцию доставки через select!: завершаем текущую отправку
+        // и запись state.json, а между серверами/фазами проверяем shutdown_rx.
+        let (lol_err, val_err, ow_err, dl_err, cs2_err, dota2_err) = tokio::join!(
+            poll_lol(&pctx),
+            poll_valorant(&pctx),
+            poll_overwatch(&pctx),
+            poll_deadlock(&pctx),
+            poll_steam_game(&pctx, Game::CounterStrike2),
+            poll_steam_game(&pctx, Game::Dota2),
+        );
 
-        let (lol_err, val_err, ow_err, dl_err, cs2_err, dota2_err) = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    info!("PatchPulse: фоновый поллер прерван сигналом остановки.");
-                    break;
-                }
-                continue;
-            }
-            res = poll_fut => res,
-        };
+        if *shutdown_rx.borrow() {
+            info!("PatchPulse: фоновый поллер аккуратно завершён после сохранения состояния.");
+            break;
+        }
 
         metrics.record_poll_success();
         if lol_err || val_err || ow_err || dl_err || cs2_err || dota2_err {
@@ -199,6 +205,9 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
                 .update_presence(|p| p.lol_status = Some(status_line));
 
             for &guild_id in pctx.guilds.keys() {
+                if pctx.is_shutting_down() {
+                    break;
+                }
                 let Some(settings) = pctx.store.guild_settings(guild_id).await else {
                     continue;
                 };
@@ -210,6 +219,9 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
                     continue;
                 };
                 for alert in alerts {
+                    if pctx.is_shutting_down() {
+                        break;
+                    }
                     if pctx
                         .store
                         .is_incident_seen(guild_id, &alert.unique_key)
@@ -224,6 +236,9 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
                         .mark_incident_seen(guild_id, alert.unique_key.clone())
                         .await
                     {
+                        pctx.store
+                            .record_unflushed_incident(guild_id, alert.unique_key.clone())
+                            .await;
                         error!("Не удалось сохранить отметку инцидента LoL для {guild_id}: {e}");
                     }
                 }
@@ -239,6 +254,10 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
             had_errors = true;
             warn!("Не удалось получить статус серверов LoL: {e}");
         }
+    }
+
+    if pctx.is_shutting_down() {
+        return had_errors;
     }
 
     match riot.fetch_clash_schedule().await {
@@ -278,6 +297,9 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
             });
 
             for entry in entries {
+                if pctx.is_shutting_down() {
+                    break;
+                }
                 let event = entry.event;
                 let until_start = event.start_time - now;
                 let should_remind = !entry.cancelled
@@ -285,6 +307,9 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
                     && until_start <= Duration::minutes(pctx.cfg.clash_remind_mins);
 
                 for &guild_id in pctx.guilds.keys() {
+                    if pctx.is_shutting_down() {
+                        break;
+                    }
                     let Some(settings) = pctx.store.guild_settings(guild_id).await else {
                         continue;
                     };
@@ -322,6 +347,9 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
                             .mark_clash_reminded(guild_id, event.phase_id)
                             .await
                         {
+                            pctx.store
+                                .record_unflushed_clash_reminded(guild_id, event.phase_id)
+                                .await;
                             error!(
                                 "Не удалось сохранить отметку напоминания Clash для {guild_id}: {e}"
                             );
@@ -364,6 +392,9 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
     let mut found_official_patch = false;
     let mut news_by_locale = HashMap::new();
     for locale in BotLocale::ALL {
+        if pctx.is_shutting_down() {
+            return had_errors;
+        }
         match riot
             .fetch_latest_news_for_locale(locale, pctx.cfg.news_fetch_limit)
             .await
@@ -402,7 +433,8 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
     pctx.deliver_localized_to_guilds(Game::LeagueOfLegends, &news_by_locale)
         .await;
 
-    if !found_official_patch
+    if !pctx.is_shutting_down()
+        && !found_official_patch
         && pctx
             .metrics
             .presence
@@ -417,7 +449,12 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
         });
     }
 
-    if !any_riot_unauthorized
+    // Ротацию и демо-профиль для веб-снимка опрашиваем только при включённом Web API
+    let web_api_enabled = pctx.cfg.web_api_token.is_some();
+
+    if web_api_enabled
+        && !pctx.is_shutting_down()
+        && !any_riot_unauthorized
         && pctx.public_snapshot.rotation_is_stale(1800)
         && let Ok(rotations) = riot
             .fetch_champion_rotation_for_locales(&BotLocale::ALL)
@@ -428,7 +465,9 @@ async fn poll_lol(pctx: &PollContext<'_>) -> bool {
         }
     }
 
-    if !any_riot_unauthorized
+    if web_api_enabled
+        && !pctx.is_shutting_down()
+        && !any_riot_unauthorized
         && pctx.public_snapshot.profile_is_stale(1800)
         && let Some(raw_id) = pctx.cfg.web_demo_lol_profile.as_deref()
         && let Ok((name, tag)) = parse_riot_id(raw_id)
@@ -463,6 +502,9 @@ async fn poll_valorant(pctx: &PollContext<'_>) -> bool {
     let mut news_by_locale = HashMap::new();
 
     for locale in BotLocale::ALL {
+        if pctx.is_shutting_down() {
+            return had_errors;
+        }
         match pctx
             .providers
             .riot

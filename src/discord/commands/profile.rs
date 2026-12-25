@@ -12,7 +12,9 @@ use crate::providers::riot::profile::{
 use crate::storage::{BotLocale, LinkedLolProfile};
 use serde_json::Value;
 use serenity::all::User;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const PROFILE_CMD_COOLDOWN: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileView {
@@ -477,6 +479,18 @@ pub async fn lol(
         (linked.game_name, linked.tag_line, reg)
     };
 
+    if let Some(wait_secs) = ctx
+        .data()
+        .interactions
+        .check_profile_command_cooldown(ctx.author().id, PROFILE_CMD_COOLDOWN)
+        .await
+    {
+        return Err(BotError::localized(
+            format!("Подожди {wait_secs} сек. перед следующим запросом `/profile`."),
+            format!("Please wait {wait_secs}s before running `/profile` again."),
+        ));
+    }
+
     ctx.defer().await?;
 
     let profile = ctx
@@ -494,6 +508,7 @@ pub async fn lol(
             view: ProfileView::Overview,
             locale,
             last_refresh: Instant::now(),
+            in_flight: false,
         })
         .await;
 
@@ -513,6 +528,17 @@ pub async fn link(
     let locale = resolve_ctx_locale(ctx).await;
     let (game_name, tag_line) = parse_riot_id(&riot_id)?;
     let target_region = region.unwrap_or_else(|| ctx.data().providers.riot.default_region());
+    if let Some(wait_secs) = ctx
+        .data()
+        .interactions
+        .check_profile_command_cooldown(ctx.author().id, PROFILE_CMD_COOLDOWN)
+        .await
+    {
+        return Err(BotError::localized(
+            format!("Подожди {wait_secs} сек. перед следующим запросом `/profile`."),
+            format!("Please wait {wait_secs}s before running `/profile` again."),
+        ));
+    }
 
     ctx.defer().await?;
 
@@ -544,6 +570,7 @@ pub async fn link(
             view: ProfileView::Overview,
             locale,
             last_refresh: Instant::now(),
+            in_flight: false,
         })
         .await;
 

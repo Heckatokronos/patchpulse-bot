@@ -2,7 +2,7 @@ use crate::discord::{Context, resolve_ctx_locale};
 use crate::error::BotError;
 use crate::models::Game;
 use crate::storage::{BotLocale, LolNewsFilter};
-use serenity::all::{ChannelId, Role, RoleId};
+use serenity::all::{ChannelId, CreateAllowedMentions, Role, RoleId};
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum LolFilterChoice {
@@ -203,6 +203,11 @@ pub async fn setup(
         }
     };
 
-    ctx.say(response).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(response)
+            .allowed_mentions(CreateAllowedMentions::new().empty_roles().empty_users()),
+    )
+    .await?;
     Ok(())
 }

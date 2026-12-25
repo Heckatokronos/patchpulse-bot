@@ -35,6 +35,7 @@ async fn main() -> error::Result<()> {
     let delivery_gate = Arc::new(NewsDeliveryGate::new());
     let metrics = Arc::new(BotMetrics::new());
     let public_snapshot = Arc::new(PublicSnapshot::new());
+    public_snapshot.set_featured_profile_enabled(cfg.web_demo_lol_profile.is_some());
     let voice_tracker = Arc::new(VoiceTracker::new());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -51,8 +52,7 @@ async fn main() -> error::Result<()> {
 
     let intents = GatewayIntents::non_privileged()
         | GatewayIntents::GUILD_VOICE_STATES
-        | GatewayIntents::DIRECT_MESSAGES
-        | GatewayIntents::MESSAGE_CONTENT;
+        | GatewayIntents::DIRECT_MESSAGES;
 
     let mut client = ClientBuilder::new(&cfg.discord_token, intents)
         .framework(framework)

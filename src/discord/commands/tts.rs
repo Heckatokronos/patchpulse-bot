@@ -1,9 +1,10 @@
 use crate::discord::tts::{
-    TtsVoice, leave_voice_channel, speak_text_for_user, stop_playback_for_user,
+    TtsVoice, leave_voice_channel_for_user, speak_text_for_user, stop_playback_for_user,
 };
 use crate::discord::{Context, resolve_ctx_locale};
 use crate::error::BotError;
 use crate::storage::BotLocale;
+use serenity::all::Permissions;
 
 /// Choose your personal TTS voice
 #[poise::command(slash_command)]
@@ -75,8 +76,22 @@ pub async fn say(
 pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     let guild_id = ctx.guild_id().expect("Guild-only command");
     let locale = resolve_ctx_locale(ctx).await;
-    let left =
-        leave_voice_channel(ctx.serenity_context(), &ctx.data().voice_tracker, guild_id).await?;
+    let is_privileged = ctx
+        .author_member()
+        .await
+        .and_then(|m| m.permissions)
+        .is_some_and(|p| {
+            p.contains(Permissions::ADMINISTRATOR) || p.contains(Permissions::MOVE_MEMBERS)
+        });
+    let left = leave_voice_channel_for_user(
+        ctx.serenity_context(),
+        &ctx.data().store,
+        &ctx.data().voice_tracker,
+        guild_id,
+        ctx.author().id,
+        is_privileged,
+    )
+    .await?;
 
     let msg = match (locale, left) {
         (BotLocale::Ru, true) => "👋 Вышел из голосового канала.",

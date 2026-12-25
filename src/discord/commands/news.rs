@@ -1,5 +1,7 @@
 use crate::discord::components_v2::{container, reply_v2_deferred, separator, text_display};
-use crate::discord::interactions::{LfgCardState, build_lfg_v2_components};
+use crate::discord::interactions::{
+    LfgCardState, build_lfg_v2_components, normalize_lfg_title_raw,
+};
 use crate::discord::publisher::DiscordPublisher;
 use crate::discord::{Context, resolve_ctx_locale};
 use crate::error::BotError;
@@ -7,6 +9,7 @@ use crate::models::Game;
 use crate::providers::text::truncate_with_ellipsis;
 use crate::storage::BotLocale;
 use std::collections::HashMap;
+use tracing::warn;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum NewsTarget {
@@ -76,17 +79,6 @@ pub async fn news(
 
     let target = game.unwrap_or(NewsTarget::All);
     let reset = reset_cache.unwrap_or(false);
-    if reset {
-        match target.as_game() {
-            None => ctx.data().store.clear_seen_news(guild_id).await?,
-            Some(g) => {
-                ctx.data()
-                    .store
-                    .clear_seen_news_for_game(guild_id, g, |url| g.url_matches(url))
-                    .await?;
-            }
-        }
-    }
 
     let limit = ctx.data().cfg.news_fetch_limit;
     let publisher = DiscordPublisher::new(ctx.serenity_context().http.as_ref());
@@ -96,12 +88,33 @@ pub async fn news(
     let providers = &ctx.data().providers;
 
     let mut summary_parts = Vec::new();
+    let mut failed_games = Vec::new();
     for &g in target.games() {
         if settings.channel_for(g).is_none() {
             continue;
         }
-        let articles = providers.fetch_news_for_game(g, locale, limit).await?;
-        let sent = publisher
+        let articles = match providers.fetch_news_for_game(g, locale, limit).await {
+            Ok(a) => a,
+            Err(e) => {
+                warn!(
+                    "Не удалось загрузить новости {} для /news: {e}",
+                    g.meta().short_name
+                );
+                failed_games.push(g.meta().short_name);
+                continue;
+            }
+        };
+        if reset
+            && let Err(e) = store
+                .clear_seen_news_for_game(guild_id, g, |url| g.url_matches(url))
+                .await
+        {
+            warn!(
+                "Не удалось очистить кэш {} для {guild_id}: {e}",
+                g.meta().short_name
+            );
+        }
+        match publisher
             .deliver_news_for_guild(
                 store,
                 interactions,
@@ -110,11 +123,20 @@ pub async fn news(
                 &articles,
                 reset,
             )
-            .await?;
-        summary_parts.push(format!("**{sent}** {}", g.meta().short_name));
+            .await
+        {
+            Ok(sent) => summary_parts.push(format!("**{sent}** {}", g.meta().short_name)),
+            Err(e) => {
+                warn!(
+                    "Ошибка доставки новостей {} для {guild_id}: {e}",
+                    g.meta().short_name
+                );
+                failed_games.push(g.meta().short_name);
+            }
+        }
     }
 
-    let msg = if summary_parts.is_empty() {
+    let msg = if summary_parts.is_empty() && failed_games.is_empty() {
         match locale {
             BotLocale::Ru => "⚠️ Для выбранных игр не привязаны каналы. Используйте `/game <игра> news_channel:#канал`.".to_string(),
             BotLocale::En => "⚠️ No channels are configured for the selected games. Use `/game <game> news_channel:#channel`.".to_string(),
@@ -122,18 +144,35 @@ pub async fn news(
     } else {
         let cache_note = if reset {
             match (locale, target.as_game()) {
-                (BotLocale::Ru, None) => " (кэш этого сервера очищен)".to_string(),
+                (BotLocale::Ru, None) => " (кэш выбранных игр очищен)".to_string(),
                 (BotLocale::Ru, Some(g)) => format!(" (кэш {} очищен)", g.meta().short_name),
-                (BotLocale::En, None) => " (server cache cleared)".to_string(),
+                (BotLocale::En, None) => " (selected game caches cleared)".to_string(),
                 (BotLocale::En, Some(g)) => format!(" ({} cache cleared)", g.meta().short_name),
             }
         } else {
             String::new()
         };
-        let joined = summary_parts.join(", ");
+        let joined = if summary_parts.is_empty() {
+            "0".to_string()
+        } else {
+            summary_parts.join(", ")
+        };
+        let err_suffix = if failed_games.is_empty() {
+            String::new()
+        } else {
+            let errs = failed_games.join(", ");
+            match locale {
+                BotLocale::Ru => format!("\n⚠️ Ошибка загрузки/доставки: {errs}."),
+                BotLocale::En => format!("\n⚠️ Failed to fetch/deliver: {errs}."),
+            }
+        };
         match locale {
-            BotLocale::Ru => format!("✅ Проверка завершена{cache_note}: отправлено {joined}."),
-            BotLocale::En => format!("✅ Check complete{cache_note}: posted {joined}."),
+            BotLocale::Ru => {
+                format!("✅ Проверка завершена{cache_note}: отправлено {joined}.{err_suffix}")
+            }
+            BotLocale::En => {
+                format!("✅ Check complete{cache_note}: posted {joined}.{err_suffix}")
+            }
         }
     };
 
@@ -155,13 +194,14 @@ pub async fn clash_lfg(
         BotLocale::En => "Upcoming Clash Tournament",
     };
 
-    let cup_name = match title {
+    let raw_cup_name = match title {
         Some(t) if !t.trim().is_empty() => t,
         _ => match ctx.data().providers.riot.fetch_upcoming_clash().await {
             Ok(events) if !events.is_empty() => events[0].cup_title.clone(),
             _ => default_cup.to_string(),
         },
     };
+    let cup_name = normalize_lfg_title_raw(&raw_cup_name);
 
     let components = build_lfg_v2_components(&cup_name, &HashMap::new(), locale);
     if let Some(msg) = reply_v2_deferred(ctx, components, false).await? {
@@ -174,6 +214,7 @@ pub async fn clash_lfg(
                     title: cup_name,
                     slots: HashMap::new(),
                     locale,
+                    guild_id: ctx.guild_id(),
                 },
             )
             .await;

@@ -39,7 +39,7 @@ pub async fn lol(_ctx: Context<'_>) -> Result<(), BotError> {
 pub async fn lol_news(
     ctx: Context<'_>,
     #[description = "Text channel for LoL patch notes, news, and server status"]
-    #[channel_types("Text")]
+    #[channel_types("Text", "News")]
     channel: Option<Channel>,
     #[description = "Which LoL news categories to publish"] lol_filter: Option<LolFilterChoice>,
     #[description = "Unbind LoL news channel (default: false)"] disable: Option<bool>,
@@ -115,7 +115,7 @@ pub async fn lol_news(
 pub async fn lol_clash(
     ctx: Context<'_>,
     #[description = "Dedicated text channel for Clash announcements and lock-in reminders"]
-    #[channel_types("Text")]
+    #[channel_types("Text", "News")]
     channel: Option<Channel>,
     #[description = "Optional voice channel for Discord Scheduled Events"]
     #[channel_types("Voice")]
@@ -179,7 +179,7 @@ pub async fn lol_clash(
 pub async fn valorant(
     ctx: Context<'_>,
     #[description = "Text channel for VALORANT updates"]
-    #[channel_types("Text")]
+    #[channel_types("Text", "News")]
     news_channel: Option<Channel>,
     #[description = "Unbind VALORANT news channel (default: false)"] disable: Option<bool>,
 ) -> Result<(), BotError> {
@@ -191,7 +191,7 @@ pub async fn valorant(
 pub async fn overwatch(
     ctx: Context<'_>,
     #[description = "Text channel for Overwatch 2 updates"]
-    #[channel_types("Text")]
+    #[channel_types("Text", "News")]
     news_channel: Option<Channel>,
     #[description = "Unbind Overwatch 2 news channel (default: false)"] disable: Option<bool>,
 ) -> Result<(), BotError> {
@@ -203,7 +203,7 @@ pub async fn overwatch(
 pub async fn deadlock(
     ctx: Context<'_>,
     #[description = "Text channel for Deadlock updates"]
-    #[channel_types("Text")]
+    #[channel_types("Text", "News")]
     news_channel: Option<Channel>,
     #[description = "Unbind Deadlock news channel (default: false)"] disable: Option<bool>,
 ) -> Result<(), BotError> {
@@ -215,7 +215,7 @@ pub async fn deadlock(
 pub async fn cs2(
     ctx: Context<'_>,
     #[description = "Text channel for Counter-Strike 2 updates"]
-    #[channel_types("Text")]
+    #[channel_types("Text", "News")]
     news_channel: Option<Channel>,
     #[description = "Unbind CS2 news channel (default: false)"] disable: Option<bool>,
 ) -> Result<(), BotError> {
@@ -227,7 +227,7 @@ pub async fn cs2(
 pub async fn dota2(
     ctx: Context<'_>,
     #[description = "Text channel for Dota 2 updates"]
-    #[channel_types("Text")]
+    #[channel_types("Text", "News")]
     news_channel: Option<Channel>,
     #[description = "Unbind Dota 2 news channel (default: false)"] disable: Option<bool>,
 ) -> Result<(), BotError> {

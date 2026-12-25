@@ -32,6 +32,13 @@ pub enum BotError {
 }
 
 impl BotError {
+    pub fn localized(ru: impl Into<String>, en: impl Into<String>) -> Self {
+        Self::Localized {
+            ru: ru.into(),
+            en: en.into(),
+        }
+    }
+
     pub fn user_message(&self, locale: BotLocale) -> String {
         match locale {
             BotLocale::Ru => self.to_string(),

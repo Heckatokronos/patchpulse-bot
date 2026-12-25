@@ -244,13 +244,51 @@ fn parse_html_tag_name(inner: &str) -> (bool, String) {
 
 fn is_button_like_anchor(inner: &str) -> bool {
     let lower = inner.to_ascii_lowercase();
-    lower.contains("role=\"button\"")
-        || lower.contains("role='button'")
-        || lower.contains("class=\"button")
-        || lower.contains("class='button")
-        || lower.contains(" button")
-        || lower.contains("btn-")
-        || lower.contains("cta-")
+    if lower.contains("role=\"button\"") || lower.contains("role='button'") {
+        return true;
+    }
+    for prefix in ["class=\"", "class='"] {
+        if let Some(pos) = lower.find(prefix) {
+            let quote = prefix.as_bytes()[prefix.len() - 1] as char;
+            let rest = &lower[pos + prefix.len()..];
+            let classes = rest.split(quote).next().unwrap_or("");
+            if classes.split_whitespace().any(|tok| {
+                tok == "button"
+                    || tok == "btn"
+                    || tok.starts_with("btn-")
+                    || tok.starts_with("button-")
+                    || tok.starts_with("cta-")
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_closing_tag_ahead(chars: &[char], from: usize, tag: &str) -> bool {
+    let mut k = from;
+    let len = chars.len();
+    while k + 2 < len {
+        if chars[k] == '<' && chars[k + 1] == '/' {
+            let mut end = k + 2;
+            while end < len && chars[end] != '>' && end - k < 64 {
+                end += 1;
+            }
+            if end < len && chars[end] == '>' {
+                let name: String = chars[k + 2..end]
+                    .iter()
+                    .take_while(|c| !c.is_whitespace())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if name == tag {
+                    return true;
+                }
+            }
+        }
+        k += 1;
+    }
+    false
 }
 
 /// Преобразует HTML-блоки в читаемый текст: вырезает `<script>`/`<style>`/`<svg>`/`<button>`
@@ -321,38 +359,21 @@ fn render_html_to_text(input: &str, strip_bbcode: bool) -> String {
                 }
 
                 if !is_closing && !is_self_closing {
-                    match tag.as_str() {
-                        "script" => {
-                            skip_until_tag = Some("script");
-                            i = end + 1;
-                            continue;
+                    let skip_tag = match tag.as_str() {
+                        "script" => Some("script"),
+                        "style" => Some("style"),
+                        "noscript" => Some("noscript"),
+                        "svg" => Some("svg"),
+                        "button" => Some("button"),
+                        "a" if is_button_like_anchor(&inner) => Some("a"),
+                        _ => None,
+                    };
+                    if let Some(target_tag) = skip_tag {
+                        if has_closing_tag_ahead(&chars, end + 1, target_tag) {
+                            skip_until_tag = Some(target_tag);
                         }
-                        "style" => {
-                            skip_until_tag = Some("style");
-                            i = end + 1;
-                            continue;
-                        }
-                        "noscript" => {
-                            skip_until_tag = Some("noscript");
-                            i = end + 1;
-                            continue;
-                        }
-                        "svg" => {
-                            skip_until_tag = Some("svg");
-                            i = end + 1;
-                            continue;
-                        }
-                        "button" => {
-                            skip_until_tag = Some("button");
-                            i = end + 1;
-                            continue;
-                        }
-                        "a" if is_button_like_anchor(&inner) => {
-                            skip_until_tag = Some("a");
-                            i = end + 1;
-                            continue;
-                        }
-                        _ => {}
+                        i = end + 1;
+                        continue;
                     }
                 }
 
@@ -1015,8 +1036,49 @@ impl RenderedSteamLine {
     }
 }
 
+fn decode_numeric_entities(input: &str) -> String {
+    if !input.contains("&#") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("&#") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(semi) = after.find(';').filter(|&idx| idx > 0 && idx <= 8) {
+            let num_str = &after[..semi];
+            let parsed = if let Some(hex) = num_str
+                .strip_prefix('x')
+                .or_else(|| num_str.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                num_str.parse::<u32>().ok()
+            };
+            if let Some(ch) = parsed.and_then(char::from_u32) {
+                match ch {
+                    '\u{2018}' | '\u{2019}' => out.push('\''),
+                    '\u{201C}' | '\u{201D}' => out.push('"'),
+                    '\u{2013}' | '\u{2014}' => out.push('-'),
+                    '\u{00A0}' => out.push(' '),
+                    c => out.push(c),
+                }
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn decode_html_entities(input: &str) -> String {
-    input
+    // Сначала декодируем числовые сущности, затем именованные (и &amp; последним),
+    // чтобы не допускать двойного анэскейпа вида &amp;#8217; -> ’
+    let numeric = decode_numeric_entities(input);
+    numeric
         .replace("&nbsp;", " ")
         .replace("&quot;", "\"")
         .replace("&ldquo;", "\"")
@@ -1572,5 +1634,13 @@ mod tests {
             "{summary}"
         );
         assert!(bullets[3].starts_with("• Clash tournaments"), "{summary}");
+    }
+
+    #[test]
+    fn decode_html_entities_handles_numeric_entities_and_unclosed_button() {
+        let html = "<p>Don&#8217;t miss Patch&#x2013;26.24</p><button>Broken<p>Still visible</p>";
+        let cleaned = clean_rich_text(html, 500, false, false);
+        assert!(cleaned.contains("Don't miss Patch-26.24"), "{cleaned}");
+        assert!(cleaned.contains("Still visible"), "{cleaned}");
     }
 }

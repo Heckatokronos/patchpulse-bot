@@ -1,8 +1,10 @@
 import asyncio
 import concurrent.futures
+import hmac
 import inspect
 import json
 import logging
+import os
 import re
 import socket
 import sys
@@ -32,9 +34,17 @@ FALLBACK_VOICE = {
     "en-US-JennyNeural": "en-US-ChristopherNeural",
 }
 
-FIRST_CHUNK_TIMEOUT_SECS = 10.0
-CHUNK_IDLE_TIMEOUT_SECS = 10.0
-MAX_REQUEST_BODY_BYTES = 64 * 1024
+ALLOWED_VOICES = frozenset(FALLBACK_VOICE.keys())
+RATE_PATTERN = re.compile(r"^[+-]\d{1,3}%$")
+
+FIRST_CHUNK_TIMEOUT_SECS = 7.0
+CHUNK_IDLE_TIMEOUT_SECS = 8.0
+FIRST_BYTE_OUTER_TIMEOUT_SECS = 15.0
+MAX_REQUEST_BODY_BYTES = 8 * 1024
+MAX_TEXT_CHARS = 1000
+MAX_CONCURRENT_SYNTH = 8
+SYNTH_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_SYNTH)
+TTS_DAEMON_TOKEN = os.environ.get("TTS_DAEMON_TOKEN", "").strip()
 
 
 def _run_loop():
@@ -177,6 +187,7 @@ async def stream_to_queue(
     )
 
     if cancel_event.is_set():
+        await q.put(None)
         return
 
     # Повтор №1: тем же выбранным голосом с очищенной пунктуацией
@@ -207,17 +218,25 @@ async def stream_to_queue(
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 15
+
+    def _send_plain(self, code: int, body: bytes):
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if code >= 400:
+            # Закрываем HTTP/1.1 keep-alive соединение при раннем отказе до чтения rfile,
+            # иначе непрочитанное тело POST десинхронизирует следующий запрос в пуле.
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         if self.path == "/health":
             if not LOOP.is_running():
                 self.send_error(500, "Event loop is not running")
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(b"ok")
+            self._send_plain(200, b"ok")
             return
         self.send_error(404)
 
@@ -226,22 +245,61 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
 
+        if TTS_DAEMON_TOKEN:
+            provided = (self.headers.get("X-Internal-Token") or "").strip()
+            if not hmac.compare_digest(
+                provided.encode("utf-8"),
+                TTS_DAEMON_TOKEN.encode("utf-8"),
+            ):
+                self._send_plain(401, b"unauthorized")
+                return
+
+        if not SYNTH_SEMAPHORE.acquire(blocking=False):
+            self._send_plain(503, b"tts daemon busy")
+            return
+
         cancel_event = None
+        synth_fut = None
+        get_fut = None
         headers_sent = False
 
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > MAX_REQUEST_BODY_BYTES:
-                self.send_error(400, "Invalid Content-Length")
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_plain(400, b"Invalid Content-Length")
                 return
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            raw_text = payload.get("text", "").strip()
+            if length <= 0 or length > MAX_REQUEST_BODY_BYTES:
+                self._send_plain(400, b"Invalid Content-Length")
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self._send_plain(400, b"Invalid JSON payload")
+                return
+            if not isinstance(payload, dict):
+                self._send_plain(400, b"JSON body must be an object")
+                return
+
+            raw_text = payload.get("text", "")
             voice = payload.get("voice", "ru-RU-DmitryNeural")
             rate = payload.get("rate", "+0%")
+            if not isinstance(raw_text, str) or not isinstance(voice, str) or not isinstance(rate, str):
+                self._send_plain(400, b"text, voice, and rate must be strings")
+                return
+            if voice not in ALLOWED_VOICES:
+                self._send_plain(400, b"Unsupported voice")
+                return
+            if not RATE_PATTERN.match(rate.strip()):
+                self._send_plain(400, b"Invalid rate")
+                return
 
-            prepared = _prepare_text(raw_text)
+            prepared = _prepare_text(raw_text.strip())
             if not prepared or not any(ch.isalnum() for ch in prepared):
-                self.send_error(400, "Empty text")
+                self._send_plain(400, b"Empty text")
+                return
+            if len(prepared) > MAX_TEXT_CHARS:
+                self._send_plain(400, b"Text too long")
                 return
 
             async def _init_queue():
@@ -250,12 +308,14 @@ class Handler(BaseHTTPRequestHandler):
             q, cancel_event = asyncio.run_coroutine_threadsafe(_init_queue(), LOOP).result(
                 timeout=5.0
             )
-            asyncio.run_coroutine_threadsafe(
-                stream_to_queue(prepared, voice, rate, q, cancel_event),
+            synth_fut = asyncio.run_coroutine_threadsafe(
+                stream_to_queue(prepared, voice, rate.strip(), q, cancel_event),
                 LOOP,
             )
 
-            first = asyncio.run_coroutine_threadsafe(q.get(), LOOP).result(timeout=24.0)
+            get_fut = asyncio.run_coroutine_threadsafe(q.get(), LOOP)
+            first = get_fut.result(timeout=FIRST_BYTE_OUTER_TIMEOUT_SECS)
+            get_fut = None
             if isinstance(first, Exception):
                 raise first
 
@@ -275,7 +335,9 @@ class Handler(BaseHTTPRequestHandler):
             if first is not None:
                 write_chunk(first)
                 while True:
-                    item = asyncio.run_coroutine_threadsafe(q.get(), LOOP).result(timeout=20.0)
+                    get_fut = asyncio.run_coroutine_threadsafe(q.get(), LOOP)
+                    item = get_fut.result(timeout=15.0)
+                    get_fut = None
                     if item is None:
                         break
                     if isinstance(item, Exception):
@@ -291,36 +353,37 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except concurrent.futures.TimeoutError:
+            if get_fut is not None:
+                get_fut.cancel()
             if cancel_event is not None:
                 LOOP.call_soon_threadsafe(cancel_event.set)
+            if synth_fut is not None:
+                synth_fut.cancel()
             if headers_sent:
                 self.close_connection = True
                 return
-            err = b"timed out waiting for edge-tts stream"
             try:
-                self.send_response(502)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(err)))
-                self.end_headers()
-                self.wfile.write(err)
+                self._send_plain(502, b"timed out waiting for edge-tts stream")
             except Exception:
                 pass
         except Exception as e:
+            if get_fut is not None:
+                get_fut.cancel()
             if cancel_event is not None:
                 LOOP.call_soon_threadsafe(cancel_event.set)
+            if synth_fut is not None:
+                synth_fut.cancel()
             if headers_sent:
                 self.close_connection = True
                 return
             msg = str(e).strip() or type(e).__name__
             err = msg.encode("utf-8", errors="replace")
             try:
-                self.send_response(502)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(err)))
-                self.end_headers()
-                self.wfile.write(err)
+                self._send_plain(502, err)
             except Exception:
                 pass
+        finally:
+            SYNTH_SEMAPHORE.release()
 
     def log_message(self, format, *args):
         return
@@ -329,4 +392,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     logger.info("Starting edge-tts-daemon on 127.0.0.1:8765")
     server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+    server.daemon_threads = True
     server.serve_forever()

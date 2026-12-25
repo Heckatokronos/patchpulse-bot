@@ -3,6 +3,7 @@ use crate::error::{BotError, Result};
 use crate::models::{Game, NewsArticle, NewsCategory};
 use crate::providers::text::{build_article_highlights, clean_rich_text, is_ui_boilerplate};
 use crate::storage::BotLocale;
+use reqwest::Url;
 use serde_json::Value;
 
 impl RiotClient {
@@ -56,7 +57,7 @@ impl RiotClient {
 
         for article in &mut articles {
             if let Some((short_cached, full_cached)) =
-                self.article_cache.read().await.get(&article.url).cloned()
+                self.article_cache.read().await.get(&article.url)
             {
                 if !short_cached.is_empty() {
                     article.description = short_cached;
@@ -68,16 +69,11 @@ impl RiotClient {
             if let Ok((short_desc, full_desc)) = self
                 .fetch_article_summary(&article.url, &article.title, article.category)
                 .await
+                && !short_desc.is_empty()
             {
-                if !short_desc.is_empty() {
-                    article.description = short_desc.clone();
-                    article.full_description = full_desc.clone();
-                }
-                let mut cache = self.article_cache.write().await;
-                if cache.len() >= 100 {
-                    cache.clear();
-                }
-                cache.insert(
+                article.description = short_desc.clone();
+                article.full_description = full_desc.clone();
+                self.article_cache.write().await.insert(
                     article.url.clone(),
                     (
                         article.description.clone(),
@@ -100,7 +96,8 @@ impl RiotClient {
         let mut paragraphs = Vec::new();
 
         if let Ok(next_data) = parse_next_data(&html) {
-            collect_body_html(&next_data, &mut paragraphs);
+            let mut total_bytes = 0usize;
+            collect_body_html(&next_data, &mut paragraphs, &mut total_bytes);
         }
 
         let combined = paragraphs.join("\n\n");
@@ -138,21 +135,44 @@ fn parse_next_data(html: &str) -> Result<Value> {
     Ok(serde_json::from_str(&html[start..start + end])?)
 }
 
+fn resolve_allowed_riot_url(base_origin: &str, raw: &str) -> Option<String> {
+    let base = Url::parse(base_origin).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Url::parse(trimmed).ok()?
+    } else {
+        base.join(trimmed).ok()?
+    };
+
+    if parsed.scheme() != "https" || !parsed.path().contains("/news/") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "www.leagueoflegends.com"
+            | "leagueoflegends.com"
+            | "playvalorant.com"
+            | "www.playvalorant.com"
+    );
+    if !allowed {
+        return None;
+    }
+    Some(parsed.into())
+}
+
 fn extract_articles(val: &Value, game: Game, base_origin: &str, out: &mut Vec<NewsArticle>) {
     match val {
         Value::Object(map) => {
             if let (Some(title), Some(rel_url)) = (
                 map.get("title").and_then(|v| v.as_str()),
                 val.pointer("/action/payload/url").and_then(|v| v.as_str()),
-            ) && rel_url.contains("/news/")
-                && !title.is_empty()
+            ) && !title.is_empty()
+                && let Some(full_url) = resolve_allowed_riot_url(base_origin, rel_url)
             {
-                let full_url = if rel_url.starts_with("http") {
-                    rel_url.to_string()
-                } else {
-                    format!("{base_origin}{rel_url}")
-                };
-
                 let desc = map
                     .get("description")
                     .and_then(|v| v.as_str())
@@ -233,8 +253,8 @@ fn is_non_article_blade(map: &serde_json::Map<String, Value>) -> bool {
     false
 }
 
-fn collect_body_html(val: &Value, out: &mut Vec<String>) {
-    if out.iter().map(|s| s.len()).sum::<usize>() > 24_000 {
+fn collect_body_html(val: &Value, out: &mut Vec<String>, total_bytes: &mut usize) {
+    if *total_bytes > 24_000 {
         return;
     }
     match val {
@@ -253,7 +273,7 @@ fn collect_body_html(val: &Value, out: &mut Vec<String>) {
                     || body.contains("<h2")
                     || body.contains("<h3")
                     || body.contains("<h4");
-                if !has_inline_heading
+                let chunk = if !has_inline_heading
                     && let Some(blade_title) = map
                         .get("title")
                         .or_else(|| map.get("header").and_then(|h| h.get("title")))
@@ -263,20 +283,22 @@ fn collect_body_html(val: &Value, out: &mut Vec<String>) {
                     && blade_title.chars().count() <= 80
                     && !is_ui_boilerplate(blade_title)
                 {
-                    out.push(format!("<h3>{blade_title}</h3>\n{body}"));
+                    format!("<h3>{blade_title}</h3>\n{body}")
                 } else {
-                    out.push(body.to_string());
-                }
+                    body.to_string()
+                };
+                *total_bytes += chunk.len();
+                out.push(chunk);
             }
             for (k, v) in map {
                 if !is_non_article_key(k) {
-                    collect_body_html(v, out);
+                    collect_body_html(v, out, total_bytes);
                 }
             }
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_body_html(v, out);
+                collect_body_html(v, out, total_bytes);
             }
         }
         _ => {}
@@ -436,7 +458,8 @@ mod tests {
             }
         });
         let mut out = Vec::new();
-        collect_body_html(&data, &mut out);
+        let mut total_bytes = 0;
+        collect_body_html(&data, &mut out, &mut total_bytes);
         assert_eq!(out.len(), 1);
         assert!(out[0].contains("Agent balance tweaks"));
     }
@@ -453,8 +476,29 @@ mod tests {
             ]
         });
         let mut out = Vec::new();
-        collect_body_html(&data, &mut out);
+        let mut total_bytes = 0;
+        collect_body_html(&data, &mut out, &mut total_bytes);
         assert_eq!(out.len(), 1);
         assert!(out[0].starts_with("<h3>Ranked Regalia</h3>"), "{}", out[0]);
+    }
+
+    #[test]
+    fn resolve_allowed_riot_url_blocks_external_hosts_and_normalizes_paths() {
+        assert_eq!(
+            resolve_allowed_riot_url("https://www.leagueoflegends.com", "en-us/news/patch-26-24/")
+                .as_deref(),
+            Some("https://www.leagueoflegends.com/en-us/news/patch-26-24/")
+        );
+        assert!(
+            resolve_allowed_riot_url(
+                "https://www.leagueoflegends.com",
+                "https://evil.example/news/ssrf"
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_allowed_riot_url("https://www.leagueoflegends.com", "http://127.0.0.1/news/x")
+                .is_none()
+        );
     }
 }

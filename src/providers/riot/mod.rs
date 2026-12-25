@@ -8,10 +8,14 @@ use crate::error::{BotError, Result};
 use crate::providers::http::SharedHttpClient;
 use crate::storage::BotLocale;
 use serde::de::DeserializeOwned;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
+
+const MAX_ARTICLE_CACHE_ENTRIES: usize = 100;
+const MAX_PROFILE_CACHE_ENTRIES: usize = 64;
+pub(crate) const PROFILE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct DdragonChampion {
@@ -25,6 +29,71 @@ pub struct DdragonCatalog {
     pub champions: HashMap<i32, DdragonChampion>,
 }
 
+#[derive(Default)]
+pub(crate) struct ArticleCacheRing {
+    order: VecDeque<String>,
+    map: HashMap<String, (String, String)>,
+}
+
+impl ArticleCacheRing {
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn get(&self, url: &str) -> Option<(String, String)> {
+        self.map.get(url).cloned()
+    }
+
+    pub(crate) fn insert(&mut self, url: String, value: (String, String)) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(url.clone()) {
+            e.insert(value);
+            return;
+        }
+        if self.order.len() >= MAX_ARTICLE_CACHE_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(url.clone());
+        self.map.insert(url, value);
+    }
+}
+
+pub(crate) type ProfileCacheKey = (profile::LolRegion, String, String, BotLocale);
+
+#[derive(Default)]
+pub(crate) struct ProfileTtlCache {
+    order: VecDeque<ProfileCacheKey>,
+    map: HashMap<ProfileCacheKey, (Instant, profile::LolProfile)>,
+}
+
+impl ProfileTtlCache {
+    pub(crate) fn get(&self, key: &ProfileCacheKey) -> Option<profile::LolProfile> {
+        self.map.get(key).and_then(|(at, prof)| {
+            if at.elapsed() < PROFILE_CACHE_TTL {
+                Some(prof.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(crate) fn insert(&mut self, key: ProfileCacheKey, prof: profile::LolProfile) {
+        let now = Instant::now();
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key.clone()) {
+            e.insert((now, prof));
+            return;
+        }
+        if self.order.len() >= MAX_PROFILE_CACHE_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, (now, prof));
+    }
+}
+
 type ChampionCatalogCache = HashMap<&'static str, (Instant, DdragonCatalog)>;
 
 #[derive(Clone)]
@@ -33,9 +102,10 @@ pub struct RiotClient {
     pub(crate) api_key: String,
     pub(crate) platform: String,
     pub(crate) news_locale: String,
-    pub(crate) article_cache: Arc<RwLock<HashMap<String, (String, String)>>>,
+    pub(crate) article_cache: Arc<RwLock<ArticleCacheRing>>,
     pub(crate) champion_catalog: Arc<RwLock<ChampionCatalogCache>>,
     pub(crate) match_cache: Arc<RwLock<HashMap<String, profile::CachedMatch>>>,
+    pub(crate) profile_cache: Arc<RwLock<ProfileTtlCache>>,
 }
 
 impl RiotClient {
@@ -50,9 +120,10 @@ impl RiotClient {
             api_key: api_key.trim().to_string(),
             platform: platform.trim().to_lowercase(),
             news_locale: news_locale.trim().to_string(),
-            article_cache: Arc::new(RwLock::new(HashMap::new())),
+            article_cache: Arc::new(RwLock::new(ArticleCacheRing::default())),
             champion_catalog: Arc::new(RwLock::new(HashMap::new())),
             match_cache: Arc::new(RwLock::new(HashMap::new())),
+            profile_cache: Arc::new(RwLock::new(ProfileTtlCache::default())),
         }
     }
 

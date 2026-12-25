@@ -2,8 +2,8 @@ use super::commands::diagnostics::{build_health_v2_components, build_status_v2_c
 use super::commands::profile::{ProfileView, build_lol_profile_v2_components};
 use super::components_v2::{
     V2ButtonStyle, action_row, button_action, button_link, container, defer_v2_update,
-    edit_v2_interaction_response, respond_v2_message, respond_v2_update, section, separator,
-    text_display,
+    edit_v2_interaction_response, is_valid_discord_link_url, respond_v2_message, respond_v2_update,
+    section, separator, text_display,
 };
 use crate::error::Result;
 use crate::models::BotMetrics;
@@ -15,8 +15,8 @@ use chrono::Utc;
 use serde_json::Value;
 use serenity::all::{
     ButtonStyle, ComponentInteraction, Context, CreateActionRow, CreateButton, CreateEmbed,
-    CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage, MessageId,
-    UserId,
+    CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage, GuildId,
+    MessageId, UserId,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -36,6 +36,7 @@ pub const PROFILE_PREFIX: &str = "pp_prof:";
 const MAX_FULL_ARTICLES: usize = 100;
 const MAX_LFG_MESSAGES: usize = 200;
 const MAX_PROFILE_CARDS: usize = 100;
+const MAX_PROFILE_COOLDOWN_USERS: usize = 512;
 const PROFILE_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 
 static PROFILE_CARD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -46,6 +47,14 @@ pub struct CachedProfileCard {
     pub view: ProfileView,
     pub locale: BotLocale,
     pub last_refresh: Instant,
+    pub in_flight: bool,
+}
+
+pub enum ProfileRefreshGate {
+    Missing,
+    InFlight(BotLocale),
+    Cooldown(BotLocale, u64),
+    Allowed(Box<CachedProfileCard>),
 }
 
 #[derive(Clone)]
@@ -60,6 +69,7 @@ pub struct LfgCardState {
     pub title: String,
     pub slots: HashMap<ClashRole, UserId>,
     pub locale: BotLocale,
+    pub guild_id: Option<GuildId>,
 }
 
 #[derive(Default)]
@@ -68,6 +78,7 @@ pub struct InteractionStore {
     lfg_locks: RwLock<HashMap<MessageId, Arc<Mutex<()>>>>,
     lfg_states: RwLock<LfgStateRing>,
     profiles: RwLock<ProfileCardRing>,
+    profile_cmd_cooldowns: RwLock<HashMap<UserId, Instant>>,
 }
 
 #[derive(Default)]
@@ -170,11 +181,72 @@ impl InteractionStore {
         self.profiles.read().await.map.get(id).cloned()
     }
 
-    pub async fn update_profile_card(&self, id: &str, card: CachedProfileCard) {
+    pub async fn set_profile_view(
+        &self,
+        id: &str,
+        next_view: ProfileView,
+    ) -> Option<CachedProfileCard> {
         let mut guard = self.profiles.write().await;
-        if guard.map.contains_key(id) {
-            guard.map.insert(id.to_string(), card);
+        let card = guard.map.get_mut(id)?;
+        card.view = next_view;
+        Some(card.clone())
+    }
+
+    pub async fn try_begin_profile_refresh(&self, id: &str) -> ProfileRefreshGate {
+        let mut guard = self.profiles.write().await;
+        let Some(card) = guard.map.get_mut(id) else {
+            return ProfileRefreshGate::Missing;
+        };
+        if card.in_flight {
+            return ProfileRefreshGate::InFlight(card.locale);
         }
+        let elapsed = card.last_refresh.elapsed();
+        if elapsed < PROFILE_REFRESH_COOLDOWN {
+            let wait_secs = (PROFILE_REFRESH_COOLDOWN - elapsed).as_secs().max(1);
+            return ProfileRefreshGate::Cooldown(card.locale, wait_secs);
+        }
+        card.in_flight = true;
+        ProfileRefreshGate::Allowed(Box::new(card.clone()))
+    }
+
+    pub async fn finish_profile_refresh(
+        &self,
+        id: &str,
+        fresh: Option<LolProfile>,
+    ) -> Option<CachedProfileCard> {
+        let mut guard = self.profiles.write().await;
+        let card = guard.map.get_mut(id)?;
+        card.in_flight = false;
+        if let Some(profile) = fresh {
+            card.profile = profile;
+            card.last_refresh = Instant::now();
+        }
+        Some(card.clone())
+    }
+
+    /// Проверяет и атомарно фиксирует per-user кулдаун для `/profile lol` и `/profile link`.
+    pub async fn check_profile_command_cooldown(
+        &self,
+        user_id: UserId,
+        cooldown: Duration,
+    ) -> Option<u64> {
+        let mut guard = self.profile_cmd_cooldowns.write().await;
+        if let Some(&last) = guard.get(&user_id) {
+            let elapsed = last.elapsed();
+            if elapsed < cooldown {
+                return Some((cooldown - elapsed).as_secs().max(1));
+            }
+        }
+        if guard.len() >= MAX_PROFILE_COOLDOWN_USERS {
+            guard.retain(|_, ts| ts.elapsed() < cooldown);
+            if guard.len() >= MAX_PROFILE_COOLDOWN_USERS
+                && let Some((&oldest_uid, _)) = guard.iter().min_by_key(|(_, ts)| *ts)
+            {
+                guard.remove(&oldest_uid);
+            }
+        }
+        guard.insert(user_id, Instant::now());
+        None
     }
 
     pub async fn register_lfg(&self, message_id: MessageId, title: String) {
@@ -184,6 +256,7 @@ impl InteractionStore {
                 title,
                 slots: HashMap::new(),
                 locale: BotLocale::En,
+                guild_id: None,
             },
         )
         .await;
@@ -208,6 +281,7 @@ impl InteractionStore {
             title: persisted.title,
             slots,
             locale: persisted.locale,
+            guild_id: persisted.guild_id,
         };
         self.set_lfg_card(message_id, card.clone()).await;
         Some(card)
@@ -228,6 +302,7 @@ impl InteractionStore {
                 .collect(),
             updated_at: Utc::now().timestamp(),
             locale: card.locale,
+            guild_id: card.guild_id,
         };
         self.set_lfg_card(message_id, card).await;
         if let Err(e) = state_store.upsert_lfg_card(message_id, persisted).await {
@@ -338,6 +413,35 @@ impl ClashRole {
     }
 }
 
+/// Нормализует сырое название карточки `/clash_lfg` перед сохранением в state.json
+/// (без Markdown-экранирования, чтобы при повторном рендере не происходило двойного экранирования).
+pub fn normalize_lfg_title_raw(raw: &str) -> String {
+    let flat: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_with_ellipsis(&flat, 160)
+}
+
+/// Убирает переносы строк/управляющие символы и экранирует Discord Markdown/ссылки в заголовке LFG.
+pub fn sanitize_lfg_title(raw: &str) -> String {
+    let flat = normalize_lfg_title_raw(raw);
+    let mut escaped = String::with_capacity(flat.len());
+    for ch in flat.chars() {
+        if matches!(
+            ch,
+            '\\' | '[' | ']' | '*' | '_' | '~' | '`' | '|' | '>' | '#'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    truncate_with_ellipsis(&escaped, 180)
+}
+
 /// Интерактивная карточка сбора команды Clash на Components V2 (по Section на каждую роль).
 pub fn build_lfg_v2_components(
     title: &str,
@@ -346,7 +450,7 @@ pub fn build_lfg_v2_components(
 ) -> Vec<Value> {
     let filled = slots.len();
     let accent = if filled == 5 { 0x57F287 } else { 0x0AC8B9 };
-    let safe_title = truncate_with_ellipsis(title, 180);
+    let safe_title = sanitize_lfg_title(title);
 
     let (filled_label, subtitle, open_text, release_btn, claim_btn, leave_btn) = match locale {
         BotLocale::Ru => (
@@ -519,7 +623,7 @@ pub async fn handle_component_interaction(
                     vec![
                         text_display(err_head),
                         separator(true, 1),
-                        text_display(format!("{e}")),
+                        text_display(e.user_message(locale)),
                         separator(true, 1),
                         action_row(vec![button_action(
                             REFRESH_STATUS_ID,
@@ -535,6 +639,25 @@ pub async fn handle_component_interaction(
     }
 
     if custom_id == REFRESH_HEALTH_ID {
+        let is_admin = interaction
+            .member
+            .as_ref()
+            .and_then(|m| m.permissions)
+            .is_some_and(|p| p.administrator());
+        if !is_admin {
+            let denied = match locale {
+                BotLocale::Ru => "Обновлять системную диагностику могут только администраторы.",
+                BotLocale::En => "Only server administrators can refresh system diagnostics.",
+            };
+            respond_v2_message(
+                &ctx.http,
+                interaction,
+                vec![container(0xED4245, vec![text_display(denied)])],
+                true,
+            )
+            .await?;
+            return Ok(());
+        }
         let components = build_health_v2_components(metrics, state_store, riot, locale).await;
         respond_v2_update(&ctx.http, interaction, components).await?;
         return Ok(());
@@ -543,25 +666,6 @@ pub async fn handle_component_interaction(
     if let Some(rest) = custom_id.strip_prefix(PROFILE_PREFIX)
         && let Some((action, card_id)) = rest.split_once(':')
     {
-        let Some(mut cached) = store.get_profile_card(card_id).await else {
-            let expired_msg = match locale {
-                BotLocale::Ru => {
-                    "Эта карточка профиля устарела в памяти — вызови `/profile lol` заново."
-                }
-                BotLocale::En => {
-                    "This profile card has expired from cache — please run `/profile lol` again."
-                }
-            };
-            respond_v2_message(
-                &ctx.http,
-                interaction,
-                vec![container(0x5865F2, vec![text_display(expired_msg)])],
-                true,
-            )
-            .await?;
-            return Ok(());
-        };
-
         match action {
             "ov" | "ch" | "mt" => {
                 let next_view = match action {
@@ -569,7 +673,24 @@ pub async fn handle_component_interaction(
                     "mt" => ProfileView::Matches,
                     _ => ProfileView::Overview,
                 };
-                cached.view = next_view;
+                let Some(cached) = store.set_profile_view(card_id, next_view).await else {
+                    let expired_msg = match locale {
+                        BotLocale::Ru => {
+                            "Эта карточка профиля устарела в памяти — вызови `/profile lol` заново."
+                        }
+                        BotLocale::En => {
+                            "This profile card has expired from cache — please run `/profile lol` again."
+                        }
+                    };
+                    respond_v2_message(
+                        &ctx.http,
+                        interaction,
+                        vec![container(0x5865F2, vec![text_display(expired_msg)])],
+                        true,
+                    )
+                    .await?;
+                    return Ok(());
+                };
                 let components = build_lol_profile_v2_components(
                     &cached.profile,
                     card_id,
@@ -577,33 +698,73 @@ pub async fn handle_component_interaction(
                     cached.locale,
                 );
                 respond_v2_update(&ctx.http, interaction, components).await?;
-                store.update_profile_card(card_id, cached).await;
             }
             "rf" => {
-                let elapsed = cached.last_refresh.elapsed();
-                if elapsed < PROFILE_REFRESH_COOLDOWN {
-                    let wait_secs = (PROFILE_REFRESH_COOLDOWN - elapsed).as_secs().max(1);
-                    let cd_msg = match cached.locale {
-                        BotLocale::Ru => {
-                            format!("Профиль только что обновлялся — подожди {wait_secs} сек.")
-                        }
-                        BotLocale::En => {
-                            format!("This profile was just refreshed — please wait {wait_secs}s.")
-                        }
-                    };
-                    respond_v2_message(
-                        &ctx.http,
-                        interaction,
-                        vec![container(0xFEE75C, vec![text_display(cd_msg)])],
-                        true,
-                    )
-                    .await?;
-                    return Ok(());
+                let cached = match store.try_begin_profile_refresh(card_id).await {
+                    ProfileRefreshGate::Missing => {
+                        let expired_msg = match locale {
+                            BotLocale::Ru => {
+                                "Эта карточка профиля устарела в памяти — вызови `/profile lol` заново."
+                            }
+                            BotLocale::En => {
+                                "This profile card has expired from cache — please run `/profile lol` again."
+                            }
+                        };
+                        respond_v2_message(
+                            &ctx.http,
+                            interaction,
+                            vec![container(0x5865F2, vec![text_display(expired_msg)])],
+                            true,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    ProfileRefreshGate::InFlight(card_locale) => {
+                        let busy_msg = match card_locale {
+                            BotLocale::Ru => "Профиль уже обновляется — подожди пару секунд.",
+                            BotLocale::En => {
+                                "This profile is already refreshing — please wait a moment."
+                            }
+                        };
+                        respond_v2_message(
+                            &ctx.http,
+                            interaction,
+                            vec![container(0xFEE75C, vec![text_display(busy_msg)])],
+                            true,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    ProfileRefreshGate::Cooldown(card_locale, wait_secs) => {
+                        let cd_msg = match card_locale {
+                            BotLocale::Ru => {
+                                format!("Профиль только что обновлялся — подожди {wait_secs} сек.")
+                            }
+                            BotLocale::En => {
+                                format!(
+                                    "This profile was just refreshed — please wait {wait_secs}s."
+                                )
+                            }
+                        };
+                        respond_v2_message(
+                            &ctx.http,
+                            interaction,
+                            vec![container(0xFEE75C, vec![text_display(cd_msg)])],
+                            true,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    ProfileRefreshGate::Allowed(card) => card,
+                };
+
+                if let Err(e) = defer_v2_update(&ctx.http, interaction).await {
+                    store.finish_profile_refresh(card_id, None).await;
+                    return Err(e);
                 }
 
-                defer_v2_update(&ctx.http, interaction).await?;
                 match riot
-                    .fetch_lol_profile(
+                    .fetch_lol_profile_fresh(
                         &cached.profile.game_name,
                         &cached.profile.tag_line,
                         cached.profile.region,
@@ -612,18 +773,21 @@ pub async fn handle_component_interaction(
                     .await
                 {
                     Ok(fresh) => {
-                        cached.profile = fresh;
-                        cached.last_refresh = Instant::now();
+                        let updated = store
+                            .finish_profile_refresh(card_id, Some(fresh.clone()))
+                            .await;
+                        let active_view = updated.as_ref().map(|c| c.view).unwrap_or(cached.view);
                         let components = build_lol_profile_v2_components(
-                            &cached.profile,
+                            &fresh,
                             card_id,
-                            cached.view,
+                            active_view,
                             cached.locale,
                         );
                         edit_v2_interaction_response(&ctx.http, interaction, components).await?;
-                        store.update_profile_card(card_id, cached).await;
                     }
                     Err(e) => {
+                        let updated = store.finish_profile_refresh(card_id, None).await;
+                        let active_view = updated.as_ref().map(|c| c.view).unwrap_or(cached.view);
                         let (err_head, retry_btn, back_btn) = match cached.locale {
                             BotLocale::Ru => (
                                 "### ❌ Не удалось обновить профиль LoL",
@@ -636,7 +800,7 @@ pub async fn handle_component_interaction(
                                 "⬅️ Back",
                             ),
                         };
-                        let back_action = match cached.view {
+                        let back_action = match active_view {
                             ProfileView::Overview => "ov",
                             ProfileView::Champions => "ch",
                             ProfileView::Matches => "mt",
@@ -678,7 +842,7 @@ pub async fn handle_component_interaction(
                 let has_valid_url = article
                     .url
                     .as_deref()
-                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
+                    .is_some_and(is_valid_discord_link_url);
                 let raw_body = truncate_with_ellipsis(&article.full_text, 3400);
                 let (mut body, was_truncated) = strip_trailing_ellipsis_line(&raw_body);
                 if was_truncated && has_valid_url {
@@ -700,7 +864,7 @@ pub async fn handle_component_interaction(
                     text_display(body),
                 ];
                 if let Some(url) = article.url
-                    && (url.starts_with("http://") || url.starts_with("https://"))
+                    && is_valid_discord_link_url(&url)
                 {
                     inner.push(separator(true, 1));
                     inner.push(action_row(vec![button_link(&url, open_label)]));
@@ -754,6 +918,7 @@ pub async fn handle_component_interaction(
                         title,
                         slots: parse_slots_from_description(&latest_desc),
                         locale,
+                        guild_id: interaction.guild_id,
                     }
                 }
             };
@@ -879,5 +1044,14 @@ mod tests {
         let sections_en: Vec<_> = inner_en.iter().filter(|c| c["type"] == 9).collect();
         assert_eq!(sections_en[0]["accessory"]["label"], "Leave slot");
         assert_eq!(sections_en[1]["accessory"]["label"], "Claim");
+    }
+
+    #[test]
+    fn sanitize_lfg_title_strips_newlines_and_escapes_markdown_links() {
+        let raw = "Clash\n[Free RP](https://evil.test) **Admin**";
+        let sanitized = sanitize_lfg_title(raw);
+        assert!(!sanitized.contains('\n'));
+        assert!(sanitized.contains(r"\[Free RP\]"));
+        assert!(sanitized.contains(r"\*\*Admin\*\*"));
     }
 }

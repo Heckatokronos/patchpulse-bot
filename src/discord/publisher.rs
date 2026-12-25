@@ -1,6 +1,6 @@
 use super::components_v2::{
-    V2ButtonStyle, action_row, button_action, button_link, container, media_gallery, section,
-    send_v2_channel_message, separator, text_display,
+    V2ButtonStyle, action_row, button_action, button_link, container, is_valid_discord_link_url,
+    media_gallery, section, send_v2_channel_message, separator, text_display,
 };
 use super::interactions::{InteractionStore, READ_ARTICLE_PREFIX};
 use crate::error::{BotError, Result};
@@ -54,6 +54,15 @@ impl NewsDeliveryGate {
     }
 }
 
+fn is_discord_not_found(err: &BotError) -> bool {
+    matches!(
+        err,
+        BotError::Discord(serenity::Error::Http(
+            serenity::http::HttpError::UnsuccessfulRequest(resp)
+        )) if resp.status_code.as_u16() == 404 || resp.error.code == 10070
+    )
+}
+
 pub struct DiscordPublisher<'a> {
     pub http: &'a Http,
 }
@@ -94,9 +103,7 @@ impl<'a> DiscordPublisher<'a> {
             BotLocale::En => format!("-# League of Legends • Server Status • <t:{now_unix}:R>"),
         };
 
-        let header = if alert.status_url.starts_with("http://")
-            || alert.status_url.starts_with("https://")
-        {
+        let header = if is_valid_discord_link_url(&alert.status_url) {
             section(
                 vec![text_display(format!(
                     "-# {badge} • League of Legends\n### {title}"
@@ -129,15 +136,15 @@ impl<'a> DiscordPublisher<'a> {
         let now_unix = Utc::now().timestamp();
         let (head, body, foot) = match locale {
             BotLocale::Ru => (
-                "-# Системное уведомление • PatchPulse\n### ⚠️ Истёк или отклоняется Riot API Key",
-                "Riot API вернул ошибку **401/403 Forbidden**.\n\
-                Проверка расписания Clash, статуса серверов и ротации чемпионов временно недоступна, пока ключ `RIOT_API_KEY` в `.env` на сервере не будет обновлён.",
+                "-# Системное уведомление • PatchPulse\n### ⚠️ Временные ограничения Riot API",
+                "Интеграция с Riot Games API временно недоступна (ошибка авторизации ключа).\n\
+                Автообновление расписания Clash, статуса серверов и ротации чемпионов возобновится автоматически после обновления доступа администратором бота.",
                 format!("-# Зафиксировано <t:{now_unix}:R>"),
             ),
             BotLocale::En => (
-                "-# System Notice • PatchPulse\n### ⚠️ Riot API Key expired or rejected",
-                "Riot API returned **401/403 Forbidden**.\n\
-                Clash schedules, server status, and champion rotations are temporarily unavailable until `RIOT_API_KEY` is refreshed on the host.",
+                "-# System Notice • PatchPulse\n### ⚠️ Temporary Riot API outage",
+                "Riot Games API integration is temporarily unavailable due to an upstream authorization error.\n\
+                Clash schedules, server status, and champion rotations will resume automatically once the bot operator refreshes access.",
                 format!("-# Detected <t:{now_unix}:R>"),
             ),
         };
@@ -351,6 +358,16 @@ impl<'a> DiscordPublisher<'a> {
                                 );
                             }
                         }
+                        Err(e) if is_discord_not_found(&e) => {
+                            warn!(
+                                "Событие Clash ({ev_id}) для {guild_id} было удалено вручную (404) — сбрасываем event_id для пересоздания"
+                            );
+                            let _ = store
+                                .update_clash_phase_state(guild_id, event.phase_id, |s| {
+                                    s.event_id = None;
+                                })
+                                .await;
+                        }
                         Err(e) => {
                             warn!(
                                 "Не удалось обновить событие Clash ({ev_id}) для {guild_id}: {e}"
@@ -424,10 +441,16 @@ impl<'a> DiscordPublisher<'a> {
                         event.cup_title
                     );
                 }
+                Err(e) if is_discord_not_found(&e) => {
+                    info!(
+                        "Событие Clash ({ev_id}) на сервере {guild_id} уже отсутствовало (404), отмечаем отмену"
+                    );
+                }
                 Err(e) => {
                     warn!(
-                        "Не удалось удалить отменённое событие Clash ({ev_id}) для {guild_id}: {e}"
+                        "Не удалось удалить отменённое событие Clash ({ev_id}) для {guild_id} (повторим на следующем цикле): {e}"
                     );
+                    return;
                 }
             }
         }
@@ -529,7 +552,7 @@ impl<'a> DiscordPublisher<'a> {
         let title = truncate_with_ellipsis(&article.title, 220);
         let has_more_details =
             article.full_description.chars().count() > article.description.chars().count() + 40;
-        let has_url = article.url.starts_with("http://") || article.url.starts_with("https://");
+        let has_url = is_valid_discord_link_url(&article.url);
 
         let raw_body = if article.description.trim().is_empty() {
             match locale {
@@ -661,6 +684,10 @@ impl<'a> DiscordPublisher<'a> {
         ignore_seen: bool,
     ) -> Result<usize> {
         let mut sent = 0usize;
+        let mut delivered_by_game: std::collections::HashMap<Game, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut held_permits = Vec::new();
+        let mut last_err: Option<BotError> = None;
 
         for article in articles.iter().rev() {
             // Перечитываем актуальные настройки сервера перед каждой отправкой (защита от смены /setup в полёте)
@@ -679,7 +706,7 @@ impl<'a> DiscordPublisher<'a> {
                 continue;
             }
 
-            let Some(_permit) = delivery_gate.try_reserve(guild_id, &article.url) else {
+            let Some(permit) = delivery_gate.try_reserve(guild_id, &article.url) else {
                 continue;
             };
 
@@ -691,20 +718,45 @@ impl<'a> DiscordPublisher<'a> {
                 continue;
             }
 
-            self.publish_news(&settings, article, interactions).await?;
+            match self.publish_news(&settings, article, interactions).await {
+                Ok(()) => {
+                    delivered_by_game
+                        .entry(article.game)
+                        .or_default()
+                        .push(article.url.clone());
+                    held_permits.push(permit);
+                    sent += 1;
+                }
+                Err(e) => {
+                    error!(
+                        "Не удалось отправить статью {} ({}) на сервер {guild_id}: {e}",
+                        article.title, article.url
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        for (game, urls) in delivered_by_game {
             if let Err(e) = store
-                .mark_game_news_seen(guild_id, article.game, article.url.clone())
+                .mark_game_news_seen_batch(guild_id, game, urls.clone())
                 .await
             {
-                store
-                    .record_unflushed_news(guild_id, article.url.clone())
-                    .await;
+                for url in urls {
+                    store.record_unflushed_news(guild_id, game, url).await;
+                }
                 error!(
-                    "Новость {} отправлена на {guild_id}, но не удалось сохранить отметку в state.json: {e}",
-                    article.url
+                    "Новости {} отправлены на {guild_id}, но не удалось сохранить отметки в state.json: {e}",
+                    game.meta().short_name
                 );
             }
-            sent += 1;
+        }
+        drop(held_permits);
+
+        if sent == 0
+            && let Some(err) = last_err
+        {
+            return Err(err);
         }
 
         Ok(sent)

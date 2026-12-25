@@ -228,6 +228,7 @@ pub struct ChallengeSummary {
 pub(crate) struct CachedParticipant {
     puuid: String,
     team_id: i32,
+    player_subteam_id: i32,
     champion_id: i32,
     champion_name: String,
     kills: i32,
@@ -457,10 +458,12 @@ pub fn parse_riot_id(raw: &str) -> Result<(String, String)> {
     if !(1..=32).contains(&name_len)
         || !(1..=10).contains(&tag_len)
         || game_name.chars().any(|c| c.is_control() || c == '#')
-        || !tag_line.chars().all(|c| c.is_ascii_alphanumeric())
+        || !tag_line
+            .chars()
+            .all(|c| c.is_alphanumeric() && !c.is_control())
     {
         return Err(BotError::Localized {
-            ru: "Некорректный Riot ID. Формат: `Ник#Тег` (тег — только латиница и цифры, до 10 символов).".into(),
+            ru: "Некорректный Riot ID. Формат: `Ник#Тег` (тег — только буквы и цифры, до 10 символов).".into(),
             en: "Invalid Riot ID. Expected `Name#TAG` (tag must be 1–10 alphanumeric characters)."
                 .into(),
         });
@@ -538,7 +541,9 @@ fn aggregate_recent_form(matches: &[RecentMatch]) -> Option<RecentFormStats> {
     }
     let main_role = role_counts
         .into_iter()
-        .max_by_key(|&(_, count)| count)
+        .max_by(|(role_a, count_a), (role_b, count_b)| {
+            count_a.cmp(count_b).then_with(|| role_b.cmp(role_a))
+        })
         .map(|(role, _)| role.to_string());
 
     Some(RecentFormStats {
@@ -650,6 +655,8 @@ struct MatchParticipantDto {
     #[serde(default)]
     team_id: i32,
     #[serde(default)]
+    player_subteam_id: i32,
+    #[serde(default)]
     champion_id: i32,
     #[serde(default)]
     champion_name: String,
@@ -714,13 +721,17 @@ impl From<MatchDto> for CachedMatch {
                 CachedParticipant {
                     puuid: p.puuid,
                     team_id: p.team_id,
+                    player_subteam_id: p.player_subteam_id,
                     champion_id: p.champion_id,
                     champion_name: p.champion_name,
                     kills: p.kills,
                     deaths: p.deaths,
                     assists: p.assists,
                     win: p.win,
-                    remake: p.game_ended_in_early_surrender || duration_secs < 240,
+                    // Riot выставляет gameEndedInEarlySurrender=true и на /ff на 15-й минуте,
+                    // поэтому ремейком считаем только ранние сдачи до 5 минут (или матчи < 4 мин).
+                    remake: (p.game_ended_in_early_surrender && duration_secs < 300)
+                        || duration_secs < 240,
                     cs: p
                         .total_minions_killed
                         .saturating_add(p.neutral_minions_killed),
@@ -824,12 +835,48 @@ impl RiotClient {
         region: LolRegion,
         locale: BotLocale,
     ) -> Result<LolProfile> {
+        let key = (
+            region,
+            game_name.trim().to_lowercase(),
+            tag_line.trim().to_lowercase(),
+            locale,
+        );
+        if let Some(cached) = self.profile_cache.read().await.get(&key) {
+            return Ok(cached);
+        }
+        self.fetch_lol_profile_fresh(game_name, tag_line, region, locale)
+            .await
+    }
+
+    pub async fn fetch_lol_profile_fresh(
+        &self,
+        game_name: &str,
+        tag_line: &str,
+        region: LolRegion,
+        locale: BotLocale,
+    ) -> Result<LolProfile> {
         let mut by_locale = self
             .fetch_lol_profile_for_locales(game_name, tag_line, region, &[locale])
             .await?;
-        by_locale.remove(&locale).ok_or_else(|| {
+        let profile = by_locale.remove(&locale).ok_or_else(|| {
             BotError::Parse("Пустой результат загрузки профиля League of Legends".into())
-        })
+        })?;
+        let req_key = (
+            region,
+            game_name.trim().to_lowercase(),
+            tag_line.trim().to_lowercase(),
+            locale,
+        );
+        let resolved_key = (
+            region,
+            profile.game_name.to_lowercase(),
+            profile.tag_line.to_lowercase(),
+            locale,
+        );
+        let mut cache = self.profile_cache.write().await;
+        cache.insert(req_key, profile.clone());
+        cache.insert(resolved_key, profile.clone());
+        Ok(profile)
     }
 
     /// Делает один набор запросов к Riot API (`account-v1`, `summoner-v4`, `league-v4`,
@@ -1049,10 +1096,17 @@ impl RiotClient {
                 let Some(me) = m.participants.iter().find(|p| p.puuid == account.puuid) else {
                     continue;
                 };
+                let is_arena = matches!(m.queue_id, 1700 | 1710) && me.player_subteam_id > 0;
                 let team_kills: i32 = m
                     .participants
                     .iter()
-                    .filter(|p| p.team_id == me.team_id)
+                    .filter(|p| {
+                        if is_arena {
+                            p.player_subteam_id == me.player_subteam_id
+                        } else {
+                            p.team_id == me.team_id
+                        }
+                    })
                     .map(|p| p.kills)
                     .sum();
                 let kp_pct = if team_kills > 0 {
@@ -1143,6 +1197,79 @@ mod tests {
         let (name2, tag2) = parse_riot_id("AevaStyleLol#Hecka").unwrap();
         assert_eq!(name2, "AevaStyleLol");
         assert_eq!(tag2, "Hecka");
+
+        let (name3, tag3) = parse_riot_id("Игрок#РУ1").unwrap();
+        assert_eq!(name3, "Игрок");
+        assert_eq!(tag3, "РУ1");
+    }
+
+    #[test]
+    fn match_dto_distinguishes_3m_remake_from_15m_early_surrender() {
+        let make_dto = |duration: i64, early_ff: bool| MatchDto {
+            info: MatchInfoDto {
+                queue_id: 420,
+                game_duration: duration,
+                game_end_timestamp: 1_797_640_000_000,
+                game_creation: 1_797_639_000_000,
+                participants: vec![MatchParticipantDto {
+                    puuid: "p1".into(),
+                    team_id: 100,
+                    player_subteam_id: 0,
+                    champion_id: 16,
+                    champion_name: "Soraka".into(),
+                    kills: 1,
+                    deaths: 2,
+                    assists: 5,
+                    win: false,
+                    game_ended_in_early_surrender: early_ff,
+                    total_minions_killed: 20,
+                    neutral_minions_killed: 0,
+                    total_damage_dealt_to_champions: 5000,
+                    vision_score: 18,
+                    team_position: "UTILITY".into(),
+                    individual_position: "UTILITY".into(),
+                }],
+            },
+        };
+
+        let remake_3m = CachedMatch::from(make_dto(195, true));
+        assert!(remake_3m.participants[0].remake);
+
+        let ff_15m = CachedMatch::from(make_dto(915, true));
+        assert!(
+            !ff_15m.participants[0].remake,
+            "15-minute early surrender must not be dropped as a remake"
+        );
+    }
+
+    #[test]
+    fn aggregate_recent_form_breaks_main_role_ties_deterministically() {
+        let base = RecentMatch {
+            queue_id: 420,
+            queue_label: "Solo / Duo".into(),
+            champion_id: 16,
+            champion_name: "Soraka".into(),
+            champion_icon_url: None,
+            win: true,
+            remake: false,
+            kills: 3,
+            deaths: 2,
+            assists: 7,
+            cs: 100,
+            cs_per_min: 5.0,
+            dpm: 500,
+            kp_pct: 60,
+            vision_score: 25,
+            position: "TOP".into(),
+            duration_secs: 1800,
+            end_unix: 1000,
+        };
+        let mid = RecentMatch {
+            position: "MIDDLE".into(),
+            ..base.clone()
+        };
+        let form = aggregate_recent_form(&[base, mid]).unwrap();
+        assert_eq!(form.main_role.as_deref(), Some("MIDDLE"));
     }
 
     #[test]

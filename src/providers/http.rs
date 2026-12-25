@@ -7,6 +7,37 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use tokio::time::sleep;
 
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RETRY_AFTER_SLEEP_SECS: u64 = 10;
+const MAX_RETRY_AFTER_ACCEPT_SECS: u64 = 15;
+
+fn parse_retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+async fn read_body_bounded(mut resp: reqwest::Response, url: &str) -> Result<String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_HTTP_RESPONSE_BYTES
+    {
+        return Err(BotError::Parse(format!(
+            "Ответ HTTP для {url} превышает лимит {MAX_HTTP_RESPONSE_BYTES} байт ({len})"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(BotError::Parse(format!(
+                "Ответ HTTP для {url} превысил лимит {MAX_HTTP_RESPONSE_BYTES} байт"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 #[derive(Clone)]
 pub struct SharedHttpClient {
     client: Client,
@@ -63,10 +94,8 @@ impl SharedHttpClient {
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
-                    let body = resp.text().await?;
-                    if status.is_success() {
-                        return Ok(body);
-                    }
+                    let retry_after = parse_retry_after_secs(&resp);
+
                     if treat_auth_as_riot_err
                         && (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
                     {
@@ -77,16 +106,48 @@ impl SharedHttpClient {
                     if treat_auth_as_riot_err && status == StatusCode::NOT_FOUND {
                         return Err(BotError::RiotNotFound);
                     }
-                    if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-                        && attempt + 1 < HTTP_MAX_RETRIES
-                    {
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        if let Some(secs) = retry_after
+                            && secs > MAX_RETRY_AFTER_ACCEPT_SECS
+                        {
+                            return Err(BotError::localized(
+                                format!(
+                                    "Riot/API временно ограничил частоту запросов (повтори через {secs} сек)."
+                                ),
+                                format!(
+                                    "Upstream API rate-limited requests (Retry-After: {secs}s)."
+                                ),
+                            ));
+                        }
+                        if attempt + 1 < HTTP_MAX_RETRIES {
+                            let wait_secs = retry_after
+                                .map(|s| s.clamp(1, MAX_RETRY_AFTER_SLEEP_SECS))
+                                .unwrap_or(1 << attempt);
+                            sleep(Duration::from_secs(wait_secs)).await;
+                            continue;
+                        }
+                    } else if status.is_server_error() && attempt + 1 < HTTP_MAX_RETRIES {
                         sleep(Duration::from_secs(1 << attempt)).await;
                         continue;
                     }
-                    return Err(BotError::Parse(format!(
-                        "HTTP {status} для {url}: {}",
-                        truncate_with_ellipsis(&body, 300)
-                    )));
+
+                    match read_body_bounded(resp, url).await {
+                        Ok(body) if status.is_success() => return Ok(body),
+                        Ok(body) => {
+                            return Err(BotError::Parse(format!(
+                                "HTTP {status} для {url}: {}",
+                                truncate_with_ellipsis(&body, 300)
+                            )));
+                        }
+                        Err(BotError::Http(e)) => {
+                            last_err = Some(e);
+                            if attempt + 1 < HTTP_MAX_RETRIES {
+                                sleep(Duration::from_secs(1 << attempt)).await;
+                                continue;
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 Err(e) => {
                     last_err = Some(e);

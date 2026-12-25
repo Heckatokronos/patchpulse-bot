@@ -49,6 +49,12 @@ pub fn button_action(custom_id: &str, label: &str, style: V2ButtonStyle) -> Valu
     })
 }
 
+pub fn is_valid_discord_link_url(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && url.len() <= 512
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 pub fn button_link(url: &str, label: &str) -> Value {
     json!({
         "type": 2,

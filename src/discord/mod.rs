@@ -197,7 +197,26 @@ impl EventHandler for ComponentHandler {
                 info!("TTS из ЛС от {} озвучен в канале {ch_id}", msg.author.name);
             }
             Err(e) => {
-                let _ = msg.channel_id.say(&ctx.http, format!("❌ {e}")).await;
+                let dm_locale = if msg
+                    .content
+                    .chars()
+                    .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+                {
+                    BotLocale::Ru
+                } else {
+                    let voice = self.store.get_user_voice(msg.author.id).await;
+                    if voice.starts_with("ru-")
+                        && !msg.content.chars().any(|c| c.is_ascii_alphabetic())
+                    {
+                        BotLocale::Ru
+                    } else {
+                        BotLocale::En
+                    }
+                };
+                let _ = msg
+                    .channel_id
+                    .say(&ctx.http, format!("❌ {}", e.user_message(dm_locale)))
+                    .await;
             }
         }
     }

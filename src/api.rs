@@ -4,12 +4,13 @@ use crate::models::{
     StatusAlert,
 };
 use crate::providers::riot::profile::{LolProfile, RankedEntry};
+use crate::providers::text::truncate_with_ellipsis;
 use crate::storage::BotLocale;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,6 +20,7 @@ use tracing::{error, info, warn};
 
 const MAX_REQUEST_BYTES: usize = 4096;
 const READ_TIMEOUT_SECS: u64 = 3;
+const WRITE_TIMEOUT_SECS: u64 = 5;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_PUBLIC_ARTICLES_PER_GAME: usize = 3;
 const MAX_PUBLIC_ALERTS: usize = 5;
@@ -125,8 +127,8 @@ impl From<&StatusAlert> for PublicStatusAlert {
                 AlertSeverity::Incident => "incident",
                 AlertSeverity::Maintenance => "maintenance",
             },
-            title: a.title.clone(),
-            description: a.description.clone(),
+            title: truncate_with_ellipsis(&a.title, 200),
+            description: truncate_with_ellipsis(&a.description, 1500),
             status_url: a.status_url.clone(),
         }
     }
@@ -363,14 +365,28 @@ struct SnapshotInner {
 
 /// Потокобезопасный публичный кэш только-для-чтения для локального API сайта.
 /// Никогда не хранит Discord ID, секреты, `state.json` или сообщения TTS.
-#[derive(Default)]
 pub struct PublicSnapshot {
     inner: RwLock<SnapshotInner>,
+    featured_profile_enabled: AtomicBool,
+}
+
+impl Default for PublicSnapshot {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::new(SnapshotInner::default()),
+            featured_profile_enabled: AtomicBool::new(true),
+        }
+    }
 }
 
 impl PublicSnapshot {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_featured_profile_enabled(&self, enabled: bool) {
+        self.featured_profile_enabled
+            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn set_status_for_locale(&self, locale: BotLocale, alerts: &[StatusAlert]) {
@@ -503,6 +519,13 @@ impl PublicSnapshot {
             .or_else(|| snap.by_locale.get(&fallback_loc))
             .cloned()
             .unwrap_or_default();
+        let (status_alerts, status_updated_at) = if loc_data.status_updated_at.is_some() {
+            (loc_data.status_alerts, loc_data.status_updated_at)
+        } else if let Some(fb) = snap.by_locale.get(&fallback_loc) {
+            (fb.status_alerts.clone(), fb.status_updated_at)
+        } else {
+            (Vec::new(), None)
+        };
         let rotation = loc_data.rotation.or_else(|| {
             snap.by_locale
                 .get(&fallback_loc)
@@ -563,10 +586,11 @@ impl PublicSnapshot {
             },
             "status": {
                 "platform": riot_platform,
-                "alerts": loc_data.status_alerts,
-                "updated_at_unix": loc_data.status_updated_at,
+                "alerts": status_alerts,
+                "updated_at_unix": status_updated_at,
             },
             "rotation": rotation,
+            "featured_profile_enabled": self.featured_profile_enabled.load(Ordering::Relaxed),
             "featured_profile": featured_profile,
             "clash": snap.clash,
             "news": news_map,
@@ -591,12 +615,14 @@ fn parse_query_locale(raw_target: &str) -> BotLocale {
     BotLocale::En
 }
 
-/// Сравнение токена за постоянное время (защита от timing-атак).
+/// Сравнение токена за постоянное время без раннего выхода по длине (защита от timing-атак).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
-    let min_len = a.len().min(b.len());
-    for i in 0..min_len {
-        diff |= (a[i] ^ b[i]) as usize;
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ba ^ bb) as usize;
     }
     diff == 0
 }
@@ -628,8 +654,13 @@ async fn write_json_response(
          {body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
+    let write_fut = async {
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await
+    };
+    timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), write_fut)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "response write timeout"))?
 }
 
 async fn handle_connection(

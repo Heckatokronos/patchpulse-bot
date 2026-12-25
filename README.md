@@ -28,7 +28,7 @@ High-performance Discord bot written in **Rust 2024** (`rustc 1.100+`, `aws-lc-r
 
 ### Optional Read-Only Web API
 - Strictly bound to loopback (`127.0.0.1` / `::1`), `GET`-only, protected by constant-time `X-Internal-Token` verification.
-- Serves `/api/v1/public/health` and `/api/v1/public/overview?locale=en|ru` with sanitized public snapshots (uptime, server count, all 6 game feeds, status alerts, rotation, Clash schedule, and localized `changelog.json`) and **zero** Discord IDs, secrets, or TTS content.
+- Serves `/api/v1/public/health` and `/api/v1/public/overview?locale=en|ru` with sanitized public snapshots (uptime, server count, all 6 game feeds, status alerts, rotation, optional `featured_profile`, Clash schedule, and localized `changelog.json`) and **zero** Discord IDs, secrets, or TTS content.
 
 ---
 
@@ -60,7 +60,7 @@ High-performance Discord bot written in **Rust 2024** (`rustc 1.100+`, `aws-lc-r
 | Variable | Default | Description |
 |---|---|---|
 | `DISCORD_TOKEN` | *(required)* | Discord bot token |
-| `RIOT_API_KEY` | *(required)* | Riot Games Developer API key (used for LoL `/status`, `/clash`, and `/rotation`) |
+| `RIOT_API_KEY` | *(required)* | Riot Games Developer API key (used for LoL `/status`, `/clash`, `/rotation`, and `/profile`) |
 | `RIOT_PLATFORM` | `ru` | Riot platform routing region (`ru`, `euw1`, `na1`, etc.) |
 | `RIOT_NEWS_LOCALE` | `en-us` | Fallback Riot news locale (`en-us`, `ru-ru`, etc.; overridden per server via `/language`) |
 | `STATE_PATH` | `state.json` | Path to persistent JSON state file |
@@ -69,13 +69,16 @@ High-performance Discord bot written in **Rust 2024** (`rustc 1.100+`, `aws-lc-r
 | `NEWS_FETCH_LIMIT` | `5` | Max articles checked per game per cycle |
 | `CLASH_REMIND_MINS` | `35` | Minutes before Clash start to send a reminder |
 | `TTS_DAEMON_URL` | `http://127.0.0.1:8765/tts` | Local `edge-tts-daemon` HTTP endpoint |
+| `TTS_DAEMON_TOKEN` | *(empty = off)* | Optional shared `X-Internal-Token` secret protecting local `edge-tts-daemon` |
 | `EDGE_TTS_BIN` | `edge-tts` | Fallback CLI binary path if the daemon is unreachable |
 | `TTS_RATE` | `+0%` | Speech rate adjustment |
-| `TTS_TIMEOUT_SECS` | `12` | Speech synthesis timeout in seconds |
+| `TTS_TIMEOUT_SECS` | `16` | Speech synthesis timeout in seconds |
 | `TTS_MAX_CHARS` | `500` | Maximum message length for TTS |
 | `TTS_IDLE_TIMEOUT_SECS` | `900` | Auto-disconnect timeout for idle voice channels (seconds) |
 | `WEB_API_BIND` | `127.0.0.1:8766` | Loopback bind address for optional read-only site API |
 | `WEB_API_TOKEN` | *(empty = off)* | Long random secret enabling the local read-only Web API (`X-Internal-Token`) |
+| `WEB_DEMO_LOL_PROFILE` | `AevaStyleLol#Hecka` | Featured LoL Riot ID (`Name#TAG`) for the site `/profile` preview (`off` to disable) |
+| `WEB_DEMO_LOL_REGION` | `RIOT_PLATFORM` | Region code for `WEB_DEMO_LOL_PROFILE` (`ru`, `euw1`, `na1`, etc.) |
 
 ---
 

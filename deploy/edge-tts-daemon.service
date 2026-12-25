@@ -1,0 +1,19 @@
+[Unit]
+Description=Local Edge-TTS HTTP Daemon for PatchPulse
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/patchpulse-bot
+EnvironmentFile=-/opt/patchpulse-bot/.env
+ExecStart=/usr/bin/python3 /opt/patchpulse-bot/deploy/tts_daemon.py
+Restart=always
+RestartSec=3
+MemoryMax=256M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
