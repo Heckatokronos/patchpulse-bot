@@ -9,6 +9,7 @@ import re
 import socket
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import edge_tts
 
@@ -34,17 +35,31 @@ FALLBACK_VOICE = {
     "en-US-JennyNeural": "en-US-ChristopherNeural",
 }
 
-ALLOWED_VOICES = frozenset(FALLBACK_VOICE.keys())
+# Microsoft's ru-RU-* shard intermittently stalls/times out on both IPv4 & IPv6;
+# US Multilingual Neural voices speak Russian natively and stay fast (~0.8-1.5s).
+MULTILINGUAL_FALLBACK_VOICE = {
+    "ru-RU-DmitryNeural": "en-US-BrianMultilingualNeural",
+    "ru-RU-SvetlanaNeural": "en-US-EmmaMultilingualNeural",
+}
+
+ALLOWED_VOICES = frozenset(
+    set(FALLBACK_VOICE.keys()) | set(MULTILINGUAL_FALLBACK_VOICE.values())
+)
 RATE_PATTERN = re.compile(r"^[+-]\d{1,3}%$")
 
+PRIMARY_FAST_TIMEOUT_SECS = 4.0
 FIRST_CHUNK_TIMEOUT_SECS = 7.0
 CHUNK_IDLE_TIMEOUT_SECS = 8.0
-FIRST_BYTE_OUTER_TIMEOUT_SECS = 15.0
+FIRST_BYTE_OUTER_TIMEOUT_SECS = 14.0
+DEGRADED_VOICE_TTL_SECS = 300.0
 MAX_REQUEST_BODY_BYTES = 8 * 1024
 MAX_TEXT_CHARS = 1000
 MAX_CONCURRENT_SYNTH = 8
 SYNTH_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_SYNTH)
 TTS_DAEMON_TOKEN = os.environ.get("TTS_DAEMON_TOKEN", "").strip()
+
+# Accessed exclusively from the single-threaded asyncio LOOP inside stream_to_queue.
+DEGRADED_VOICES_UNTIL: dict[str, float] = {}
 
 
 def _run_loop():
@@ -89,6 +104,7 @@ async def _stream_once(
     rate: str,
     q: asyncio.Queue,
     cancel_event: asyncio.Event,
+    first_chunk_timeout: float = FIRST_CHUNK_TIMEOUT_SECS,
 ) -> bool:
     """
     Стримит один непрерывный WebSocket-поток edge-tts по IPv4 с per-chunk idle timeout.
@@ -111,7 +127,7 @@ async def _stream_once(
         while True:
             if cancel_event.is_set():
                 return got_audio
-            timeout = FIRST_CHUNK_TIMEOUT_SECS if not got_audio else CHUNK_IDLE_TIMEOUT_SECS
+            timeout = first_chunk_timeout if not got_audio else CHUNK_IDLE_TIMEOUT_SECS
             try:
                 chunk = await asyncio.wait_for(stream.__anext__(), timeout=timeout)
             except StopAsyncIteration:
@@ -145,6 +161,10 @@ class _StreamError(Exception):
         self.cause = cause
 
 
+def _is_timeout_error(err: Exception) -> bool:
+    return isinstance(err, (TimeoutError, asyncio.TimeoutError)) or "Timeout" in type(err).__name__
+
+
 async def stream_to_queue(
     text: str,
     voice: str,
@@ -156,12 +176,31 @@ async def stream_to_queue(
     Один непрерывный поток на сообщение:
     - Мгновенный старт (отдаёт чанки сразу по приходу от Microsoft).
     - Нет общего лимита на длительность всего текста (только per-chunk idle timeout).
-    - Ретрай выполняется ТОЛЬКО если ещё не было отправлено ни одного байта:
-      сначала тем же голосом, парный голос — только при явном NoAudioReceived.
+    - Если кластер ru-RU-* зависает по таймауту (>4с), мгновенно переключается на парный
+      по полу Multilingual Neural голос (US-кластер) и кэширует обход на 5 минут.
     - Никогда не склеивает два разных голоса в одном сообщении.
     """
+    now = time.monotonic()
+    ml_fallback = MULTILINGUAL_FALLBACK_VOICE.get(voice)
+    bypassed_degraded = ml_fallback is not None and now < DEGRADED_VOICES_UNTIL.get(voice, 0.0)
+    initial_voice = ml_fallback if bypassed_degraded else voice
+    initial_timeout = (
+        PRIMARY_FAST_TIMEOUT_SECS
+        if (ml_fallback is not None and not bypassed_degraded)
+        else FIRST_CHUNK_TIMEOUT_SECS
+    )
+
     try:
-        await _stream_once(text, voice, rate, q, cancel_event)
+        await _stream_once(
+            text,
+            initial_voice,
+            rate,
+            q,
+            cancel_event,
+            first_chunk_timeout=initial_timeout,
+        )
+        if not bypassed_degraded:
+            DEGRADED_VOICES_UNTIL.pop(voice, None)
         await q.put(None)
         return
     except _StreamError as wrapped:
@@ -169,7 +208,7 @@ async def stream_to_queue(
         if wrapped.sent_any:
             logger.error(
                 "TTS mid-stream error (voice=%s, len=%d): %s",
-                voice,
+                initial_voice,
                 len(text),
                 type(cause).__name__,
             )
@@ -181,7 +220,7 @@ async def stream_to_queue(
 
     logger.warning(
         "TTS initial attempt failed before first byte (voice=%s, len=%d): %s",
-        voice,
+        initial_voice,
         len(text),
         type(first_err).__name__,
     )
@@ -190,13 +229,35 @@ async def stream_to_queue(
         await q.put(None)
         return
 
-    # Повтор №1: тем же выбранным голосом с очищенной пунктуацией
-    await asyncio.sleep(0.15)
-    cleaned = _clean_punctuation_for_retry(text) or text
-    retry_voice = FALLBACK_VOICE.get(voice, voice) if _is_no_audio_error(first_err) else voice
+    # Если родной ru-RU-* завис до первого байта — ставим circuit breaker на 5 мин и сразу идём в Multilingual
+    if ml_fallback is not None and not bypassed_degraded and _is_timeout_error(first_err):
+        DEGRADED_VOICES_UNTIL[voice] = time.monotonic() + DEGRADED_VOICE_TTL_SECS
+        logger.warning(
+            "Marking %s degraded for %ds -> failing over to %s",
+            voice,
+            int(DEGRADED_VOICE_TTL_SECS),
+            ml_fallback,
+        )
+        retry_voice = ml_fallback
+        retry_text = text
+    else:
+        await asyncio.sleep(0.15)
+        retry_text = _clean_punctuation_for_retry(text) or text
+        retry_voice = (
+            FALLBACK_VOICE.get(initial_voice, initial_voice)
+            if _is_no_audio_error(first_err)
+            else initial_voice
+        )
 
     try:
-        await _stream_once(cleaned, retry_voice, rate, q, cancel_event)
+        await _stream_once(
+            retry_text,
+            retry_voice,
+            rate,
+            q,
+            cancel_event,
+            first_chunk_timeout=FIRST_CHUNK_TIMEOUT_SECS,
+        )
         await q.put(None)
     except _StreamError as wrapped:
         cause = wrapped.cause
