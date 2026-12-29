@@ -1,4 +1,4 @@
-# PatchPulse Bot `v0.8.0`
+# PatchPulse Bot `v0.9.0`
 
 **English** | [Русский](README.ru.md)
 
@@ -13,18 +13,20 @@ High-performance Discord bot written in **Rust 2024** (`rustc 1.100+`, `aws-lc-r
 
 ### Game Monitoring & Discord Cards
 - **6 Supported Games (Zero Extra API Keys):**
-  - **League of Legends & VALORANT:** official Riot Games news (`en-us` / `ru-ru`) via shared Next.js CMS parser with promo/CTA stripping and RAM article caching.
+  - **League of Legends & VALORANT:** official Riot Games news (`en-us` / `ru-ru`) via shared Next.js CMS parser with promo/CTA stripping, automatic 3-4 bullet highlights for long patches and `/dev` blogs, and RAM article caching.
   - **Overwatch 2:** dual-source feed combining Blizzard's official retail patch notes (`overwatch.blizzard.com/{locale}/news/patch-notes/`) and Steam Community Announcements (`appid=2357570`).
   - **Deadlock, Counter-Strike 2 & Dota 2:** unified Steam News API (`appid=1422450`, `730`, `570`) with native section headings and consecutive hero/map change grouping.
 - **Interactive Discord Components v2:** compact cards with cover art, a `Read more` ephemeral modal for long changelogs, direct source links, in-place refresh buttons on `/status` and `/health`, and optional auto-threads for major patches.
 - **Per-Server Localization (EN / RU):** defaults to **English** (`en-us` / `en_US`). Admins can switch any server to **Russian** (`ru-ru` / `ru_RU`) anytime via `/language` or `/setup`, dynamically switching bot replies, localized error messages, LoL / VALORANT / Overwatch 2 feeds, Riot server status translations, and Data Dragon champion names.
-- **Clash Automation & LFG:** idempotently creates, reschedules, and cancels Discord Scheduled Events for Clash phases, posts lock-in reminders, and provides persistent `/clash_lfg` 5-role signup cards that survive bot restarts.
+- **Clash Automation & LFG:** routes Clash announcements to a dedicated channel via `/game lol clash` (separate from `/game lol news`), idempotently creates, reschedules, and cancels Discord Scheduled Events for Clash phases, posts lock-in reminders, and provides persistent `/clash_lfg` 5-role signup cards that survive bot restarts.
 - **Live Server Status, Champion Rotation & Player Profiles:** `/status` for active Riot incidents & maintenance notices (filtering out archived, completed, and non-public entries), `/rotation` for weekly free standard and new-player champion pools, `/profile lol` for interactive Components v2 League of Legends stat cards (Solo/Flex rank, level, challenges, DPM/KDA/KP recent form & match history via `match-v5`, top-4 mastery with portraits, plus DPM.lol & League of Graphs links and `/profile link`), and reconnect-safe rotating Rich Presence with live patch numbers.
 
 ### Low-Latency Voice TTS
-- **Streaming Synthesis (`edge-tts-daemon` + `Songbird 0.6`):** local HTTP daemon streams audio chunks over IPv4 (`~1.2s` start latency) into an async RAM buffer feeding Songbird's mono voice pipeline.
+- **Streaming Synthesis & Automatic Failover (`edge-tts-daemon` + `Songbird 0.6`):** local HTTP daemon streams audio chunks over IPv4 (`~1.2s` start latency) into an async RAM buffer feeding Songbird's mono voice pipeline, with concurrency guards and a fast 4-second failover + 5-minute circuit breaker to US Multilingual Neural voices (`en-US-BrianMultilingualNeural`, `en-US-EmmaMultilingualNeural`) whenever `ru-RU` voices stall.
 - **Smart Language Switching & RAM Cache:** caches the latest 150 phrases in memory (never written to disk or logs) and automatically switches between English (`ChristopherNeural`, `JennyNeural`) and Russian (`DmitryNeural`, `SvetlanaNeural`) voices while preserving gender.
 - **DM-to-Voice & Queue Management:** DM the bot while in voice to speak directly without cluttering text channels (announces sender nickname with 20s deduplication). Automatically leaves empty or idle channels.
+
+- **Hardened Core & Persistence:** explicit guild permission checks on admin/voice flows, Riot API backoff/resilience, and atomic `state.json` persistence with automatic corrupt-file backup.
 
 ### Optional Read-Only Web API
 - Strictly bound to loopback (`127.0.0.1` / `::1`), `GET`-only, protected by constant-time `X-Internal-Token` verification.

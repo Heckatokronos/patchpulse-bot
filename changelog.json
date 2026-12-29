@@ -1,5 +1,22 @@
 [
   {
+    "version": "0.9.0",
+    "date_ru": "29 дек 2026",
+    "date_en": "Dec 29, 2026",
+    "tag_ru": "Релиз 0.9.0 · Профили LoL, выжимки и голос",
+    "tag_en": "Release 0.9.0 · LoL profiles, highlights & voice",
+    "title_ru": "Карточки /profile lol, отдельный канал Clash, выжимки патчей и отказоустойчивый TTS",
+    "title_en": "/profile lol cards, dedicated Clash channel, patch highlights & resilient TTS",
+    "paragraphs_ru": [
+      "Добавили интерактивные карточки профиля League of Legends (/profile lol, /profile link, /profile unlink) с вкладками «Обзор», «Чемпионы» и «Матчи»: ранг Solo/Flex, аналитика формы из match-v5 (DPM, KDA, KP%, CS/мин), топ-4 чемпионов и ссылки на DPM.lol и League of Graphs. Для крупных патчей и /dev-статей Riot бот теперь автоматически собирает краткую выжимку из 3-4 пунктов, а события Clash вынесли в отдельный текстовый канал через /game lol clash.",
+      "Усилили стабильность озвучки и ядра: в edge-tts-daemon появился быстрый 4-секундный failover с 5-минутным circuit breaker на мультиязычные голоса при зависании ru-RU, а в боте усилили проверки прав, конкурентность TTS и сохранность состояния. Сайт обновили до резиновой широкоэкранной вёрстки со сторителлингом в 4 главах, живым Web Audio эквалайзером озвучки и поиском по командам."
+    ],
+    "paragraphs_en": [
+      "Added interactive League of Legends profile cards (/profile lol, /profile link, /profile unlink) with Overview, Champions, and Matches tabs: Solo/Flex rank, match-v5 recent form analytics (DPM, KDA, KP%, CS/min), top-4 champion mastery, and direct DPM.lol and League of Graphs links. Long Riot patch notes and /dev blogs now generate automatic 3-4 bullet highlights, and Clash announcements moved to a dedicated channel via /game lol clash.",
+      "Hardened voice reliability and core resilience: edge-tts-daemon now uses a fast 4-second failover with a 5-minute circuit breaker to US Multilingual Neural voices whenever ru-RU stalls, alongside stricter permission checks, TTS concurrency limits, and atomic state durability. The companion site also launched a fluid widescreen redesign with 4-chapter storytelling, a live Web Audio TTS equalizer, and command search."
+    ]
+  },
+  {
     "version": "0.8.0",
     "date_ru": "17 дек 2026",
     "date_en": "Dec 17, 2026",
